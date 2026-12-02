@@ -1072,6 +1072,9 @@ export function ecij(configuration?: Configuration | null): Plugin {
       // module is dropped along with its stylesheet import. Rolldown does not evaluate calls as
       // constants, yet still treats the IIFE as side-effect-free, and minifiers fold it back to a
       // plain string. Do not annotate it with `@__PURE__`: terser does not inline annotated IIFEs.
+      // Rolldown 1.3.1 keeps the module that declares an inlined constant, but with an
+      // `inlineConst.pass` of 2 or more, it still drops a stylesheet when another module composes
+      // or aliases the class name: https://github.com/rolldown/rolldown/issues/12035
       // Related upstream issues (Vite's own CSS Modules lose their CSS the same way):
       // https://github.com/vitejs/vite/issues/22344
       // https://github.com/rolldown/rolldown/issues/8100

@@ -2748,6 +2748,33 @@ test('keep extracted CSS when class names are inlined through a barrel', async (
   `);
 });
 
+// From the second pass, Rolldown would also inline a class name composed in another module, and
+// drop both modules along with the stylesheet, even in versions that keep the declaring module
+test('keep extracted CSS when class names composed in another module are inlined', async () => {
+  const fixturePath = './test/fixtures/inline-const-composed.ts';
+  const result = await buildWithPlugin(fixturePath, undefined, {
+    rolldownOptions: {
+      optimization: {
+        inlineConst: { mode: 'all', pass: 2 },
+      },
+    },
+  });
+
+  expect(result.js).toMatchInlineSnapshot(`
+    "// test/fixtures/composed-class-name.ts
+    var selectedClass = \`\${(() => "css-90f511d6")()} selected\`;
+    // test/fixtures/inline-const-composed.ts
+    console.log(selectedClass);"
+  `);
+  expect(result.css).toMatchInlineSnapshot(`
+    ".css-90f511d6 {
+      border: 1px solid blue;
+      padding: 10px;
+    }/*$vite$:1*/"
+  `);
+  expect(result.logs).toMatchInlineSnapshot(`[]`);
+});
+
 test('fold class names back into plain strings when minifying', async () => {
   const fixturePath = './test/fixtures/inline-const.ts';
   const result = await buildWithPlugin(fixturePath, undefined, {
