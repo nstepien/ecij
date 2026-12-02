@@ -1228,8 +1228,8 @@ export function ecij(configuration?: Configuration | null): Plugin {
           magicString.prepend(importStatements);
         }
 
-        // Rolldown provides a magic string and generates the sourcemap natively. Vite does not
-        // forward it to plugins, in build or dev, so every Vite user goes through the fallback.
+        // Rolldown provides a magic string and generates the sourcemap natively. Vite only forwards
+        // it in builds, from Vite 8.4, so its dev server and older builds go through the fallback.
         if (meta.magicString) {
           return { code: meta.magicString };
         }

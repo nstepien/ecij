@@ -295,8 +295,32 @@ test('emit sourcemaps for transformed modules without sourcemap warnings', async
   });
 });
 
-// Vite does not forward `meta.magicString` to transform hooks,
-// so this is the only test covering the native magic string path
+// Vite only forwards `meta.magicString` to transform hooks in builds, since Vite 8.4,
+// so the dev server covers the sourcemap that the plugin generates itself
+test('emit sourcemaps for transformed modules in the Vite dev server', async () => {
+  await using server = await createDevServer('./test/fixtures');
+  const { code, map } =
+    (await server.environments.client.transformRequest('/comprehensive.input.ts'))!;
+
+  const generatedLines = code.split('\n');
+  const generatedLine = generatedLines.findIndex((line) => line.includes('"css-39ccb25d"'));
+  expect(generatedLine).not.toBe(-1);
+
+  const originalPosition = originalPositionFor(new TraceMap(map as EncodedSourceMap), {
+    line: generatedLine + 1,
+    column: generatedLines[generatedLine]!.indexOf('"css-39ccb25d"'),
+  });
+
+  expect(originalPosition).toMatchInlineSnapshot(`
+    {
+      "column": 27,
+      "line": 7,
+      "name": null,
+      "source": "comprehensive.input.ts",
+    }
+  `);
+});
+
 test('support plain Rolldown builds', async () => {
   const { chunk, logs } = await bundleWithRolldown(
     './test/fixtures/comprehensive.input.ts',
@@ -325,7 +349,6 @@ test('support plain Rolldown builds', async () => {
     [
       "test/fixtures/imported-style.ts.52184b2c.css",
       "test/fixtures/comprehensive.input.ts.adf2ce56.css",
-      "test/fixtures/imported-style.ts",
       "test/fixtures/comprehensive.input.ts",
     ]
   `);
@@ -1129,14 +1152,14 @@ test('resolve the members of namespace imports', async () => {
   expect(result.js).toMatchInlineSnapshot(`
     "// \\0rolldown/runtime.js
     var __defProp = Object.defineProperty;
-    var __exportAll = (all, no_symbols) => {
-    	let target = {};
+    var __exportAll = (all, flags) => {
+    	let target = Object.setPrototypeOf({}, null);
     	for (var name in all) __defProp(target, name, {
     		get: all[name],
     		enumerable: true
     	});
-    	if (!no_symbols) __defProp(target, Symbol.toStringTag, { value: "Module" });
-    	return target;
+    	if (!(flags & 1)) __defProp(target, Symbol.toStringTag, { value: "Module" });
+    	return flags & 2 ? target : Object.preventExtensions(target);
     };
     // index.js
     function css() {
