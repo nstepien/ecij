@@ -20,7 +20,12 @@ import type {
   TSTypeAssertion,
   UnaryOperator,
 } from '@oxc-project/types';
-import { RolldownMagicString, type Plugin, type TransformPluginContext } from 'rolldown';
+import {
+  RolldownMagicString,
+  type Plugin,
+  type TransformExtraOptions,
+  type TransformPluginContext,
+} from 'rolldown';
 import { makeIdFiltersToMatchWithQuery } from 'rolldown/filter';
 import { parseSync, Visitor } from 'rolldown/utils';
 import type { Vite } from 'vitest/node';
@@ -784,7 +789,7 @@ export function ecij(configuration?: Configuration | null): Plugin {
     context: TransformPluginContext,
     code: string,
     filePath: string,
-    meta: { magicString?: RolldownMagicString; moduleType: string },
+    meta: TransformExtraOptions,
   ): Promise<{
     magicString: RolldownMagicString | null;
     cssContent: string;
