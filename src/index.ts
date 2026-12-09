@@ -14,6 +14,7 @@ import type {
   SwitchCase,
   TaggedTemplateExpression,
   TemplateElement,
+  TemplateLiteral,
   TSAsExpression,
   TSNonNullExpression,
   TSSatisfiesExpression,
@@ -614,7 +615,8 @@ export function ecij(configuration?: Configuration | null): Plugin {
   const dependentsPerFile = new Map<string, Set<string>>();
 
   /**
-   * The module that each running transform is waiting for through `this.load()`.
+   * The module that each running transform is waiting for through `this.load()`. A transform
+   * resolves one value at a time, so it waits for one module at most.
    *
    * Key: module ID, Value: module ID
    */
@@ -897,15 +899,7 @@ export function ecij(configuration?: Configuration | null): Plugin {
       }
 
       if (expression.type === 'TemplateLiteral') {
-        const { quasis } = expression;
-        const values = expression.expressions.map((interpolation) =>
-          resolveValue(interpolation, scope, fileInfo),
-        );
-
-        return values.some((value) => value instanceof Promise)
-          ? // oxlint-disable-next-line typescript/await-thenable
-            Promise.all(values).then((resolvedValues) => templateValueOf(quasis, resolvedValues))
-          : templateValueOf(quasis, values as Array<StaticValue | undefined>);
+        return resolveTemplateLiteral(expression, scope, fileInfo, []);
       }
 
       if (expression.type === 'UnaryExpression') {
@@ -938,6 +932,34 @@ export function ecij(configuration?: Configuration | null): Plugin {
       }
 
       return resolveBinding(expression.name, bindingScope, fileInfo);
+    }
+
+    // Resolves the interpolations of a template literal that follow its resolved `values`, one at a
+    // time: a binding is cached as unknown while it resolves, so an interpolation resolved while
+    // another one is pending would take a binding they share as unknown, like in a cycle. It also
+    // keeps each transform waiting for one module at most, as `pendingLoads` expects.
+    function resolveTemplateLiteral(
+      expression: TemplateLiteral,
+      scope: Scope,
+      fileInfo: ParsedFileInfo,
+      values: Array<StaticValue | undefined>,
+    ): MaybePromise<string | undefined> {
+      const { quasis, expressions } = expression;
+
+      while (values.length < expressions.length) {
+        const value = resolveValue(expressions[values.length]!, scope, fileInfo);
+
+        if (value instanceof Promise) {
+          return value.then((resolvedValue) => {
+            values.push(resolvedValue);
+            return resolveTemplateLiteral(expression, scope, fileInfo, values);
+          });
+        }
+
+        values.push(value);
+      }
+
+      return templateValueOf(quasis, values);
     }
 
     // Resolves the binding `name` declared in `scope`: a `const` takes the class name of its css``

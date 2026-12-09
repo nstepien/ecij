@@ -767,6 +767,7 @@ test('inline string and number literal interpolations', async () => {
       color: blue;
       border: 4px solid red;
       font: bold 16px serif;
+      inset: 8px 8px;
     }/*$vite$:1*/"
   `);
   expect(result.logs).toMatchInlineSnapshot(`
@@ -789,7 +790,7 @@ test('inline string and number literal interpolations', async () => {
         "message": "skipped CSS extraction — could not resolve "-baseColor" to a static string or number",
         "plugin": "ecij",
         "pluginCode": "UNRESOLVED_INTERPOLATION",
-        "pos": 797,
+        "pos": 804,
       },
       {
         "code": "PLUGIN_WARNING",
@@ -809,7 +810,7 @@ test('inline string and number literal interpolations', async () => {
         "message": "skipped CSS extraction — interpolation is not a static string, number, or identifier",
         "plugin": "ecij",
         "pluginCode": "COMPLEX_INTERPOLATION",
-        "pos": 863,
+        "pos": 870,
       },
       {
         "code": "PLUGIN_WARNING",
@@ -829,46 +830,46 @@ test('inline string and number literal interpolations', async () => {
         "message": "skipped CSS extraction — could not resolve "plusBigInt" to a static string or number",
         "plugin": "ecij",
         "pluginCode": "UNRESOLVED_INTERPOLATION",
-        "pos": 1017,
+        "pos": 1024,
       },
       {
         "code": "PLUGIN_WARNING",
-        "frame": "52: \`;
-    53: export const unresolvedTemplateLiteralClass = css\`
-    54:   margin: \${\`\${true}px\`};
+        "frame": "53: \`;
+    54: export const unresolvedTemplateLiteralClass = css\`
+    55:   margin: \${\`\${true}px\`};
                     ^
-    55: \`;
-    56: export const booleanLiteralClass = css\`",
+    56: \`;
+    57: export const booleanLiteralClass = css\`",
         "hook": "transform",
         "id": "test/fixtures/literal-interpolation.input.ts",
         "loc": {
           "column": 12,
           "file": "test/fixtures/literal-interpolation.input.ts",
-          "line": 54,
+          "line": 55,
         },
         "message": "skipped CSS extraction — interpolation is not a static string, number, or identifier",
         "plugin": "ecij",
         "pluginCode": "COMPLEX_INTERPOLATION",
-        "pos": 1275,
+        "pos": 1319,
       },
       {
         "code": "PLUGIN_WARNING",
-        "frame": "55: \`;
-    56: export const booleanLiteralClass = css\`
-    57:   color: \${true};
+        "frame": "56: \`;
+    57: export const booleanLiteralClass = css\`
+    58:   color: \${true};
                    ^
-    58: \`;",
+    59: \`;",
         "hook": "transform",
         "id": "test/fixtures/literal-interpolation.input.ts",
         "loc": {
           "column": 11,
           "file": "test/fixtures/literal-interpolation.input.ts",
-          "line": 57,
+          "line": 58,
         },
         "message": "skipped CSS extraction — interpolation is not a static string, number, or identifier",
         "plugin": "ecij",
         "pluginCode": "COMPLEX_INTERPOLATION",
-        "pos": 1343,
+        "pos": 1387,
       },
     ]
   `);
