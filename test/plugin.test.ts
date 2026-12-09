@@ -588,11 +588,18 @@ test('skip css blocks with complex interpolations', async () => {
     var signedUnresolvedIdentifierClass = css\`
       margin: \${-unknownVariable}px;
     \`;
-    export { dynamicClass, signedDynamicClass, signedUnresolvedIdentifierClass, unresolvedIdentifierClass };"
+    var composedClass = (() => "css-b3fbc265")();
+    export { composedClass, dynamicClass, signedDynamicClass, signedUnresolvedIdentifierClass, unresolvedIdentifierClass };"
   `);
 
-  // CSS blocks with complex expressions are skipped
-  expect(result.css).toBeUndefined();
+  // CSS blocks with complex expressions are skipped, but not those that use their class names
+  expect(result.css).toMatchInlineSnapshot(`
+    ".css-b3fbc265 {
+      .css-29279c2e & {
+        padding: 0;
+      }
+    }/*$vite$:1*/"
+  `);
   expect(result.logs).toMatchInlineSnapshot(`
     [
       {
@@ -661,7 +668,8 @@ test('skip css blocks with complex interpolations', async () => {
     12: export const signedUnresolvedIdentifierClass = css\`
     13:   margin: \${-unknownVariable}px;
                     ^
-    14: \`;",
+    14: \`;
+    15: export const composedClass = css\`",
         "hook": "transform",
         "id": "test/fixtures/complex-interpolation.input.ts",
         "loc": {

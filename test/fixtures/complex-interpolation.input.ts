@@ -24,3 +24,10 @@ export const unresolvedIdentifierClass = css`
 export const signedUnresolvedIdentifierClass = css`
   margin: ${-unknownVariable}px;
 `;
+
+// The class name of a skipped block still resolves, so only the blocks that fail are skipped
+export const composedClass = css`
+  .${unresolvedIdentifierClass} & {
+    padding: 0;
+  }
+`;
