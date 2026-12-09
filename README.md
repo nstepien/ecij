@@ -165,7 +165,7 @@ export const buttonClassname = css`
 
 Parentheses and TypeScript's type assertions, like `as`, `satisfies`, and `!`, keep the value they wrap, so `export const spacing = 8 as const` resolves too.
 
-The values of external modules, which are not part of the build, are not resolved, nor are those of modules without a file, like virtual modules.
+The values of external modules, which are not part of the build, are not resolved, nor are those of modules without a file of their own, like virtual modules and modules whose IDs have queries.
 
 `let` and `var` bindings, parameters, and destructured bindings are never resolved, but they still shadow outer bindings of the same name.
 

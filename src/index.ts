@@ -610,7 +610,8 @@ export function ecij(configuration?: Configuration | null): Plugin {
   /**
    * The modules whose CSS interpolates values exported by each module.
    *
-   * Key: module ID, Value: IDs of the modules interpolating its values
+   * Key: module ID, query included, Value: IDs of the modules interpolating its values, without
+   * their queries
    */
   const dependentsPerFile = new Map<string, Set<string>>();
 
@@ -798,10 +799,15 @@ export function ecij(configuration?: Configuration | null): Plugin {
    * Extracts CSS from template literals in the source code using AST parsing.
    *
    * Supports interpolations of strings and numbers, both local and imported.
+   *
+   * `moduleId` identifies the transform in `pendingLoads`, while `filePath`, the module ID without
+   * its query, identifies the file that its dependents are updated with, and the parse of the
+   * module when its ID has no query.
    */
   async function extractCssFromCode(
     context: TransformPluginContext,
     code: string,
+    moduleId: string,
     filePath: string,
     meta: TransformExtraOptions,
   ): Promise<{
@@ -810,9 +816,14 @@ export function ecij(configuration?: Configuration | null): Plugin {
     stylesheetDependencies: Set<string>;
   }> {
     // Parse the code being transformed, as other plugins may have changed it since it was read
-    // from disk, and share the parse with the transforms that interpolate its values
+    // from disk, and share the parse with the transforms that interpolate the values of its file,
+    // unless its ID has a query: the code of such a module can differ from that of its file, like
+    // when a plugin loads it, and its own values are unknown.
     const parsedInfo = parseFile(filePath, code, parseLangOf(meta.moduleType));
-    parsedFileInfoCache.set(filePath, parsedInfo);
+
+    if (moduleId === filePath) {
+      parsedFileInfoCache.set(filePath, parsedInfo);
+    }
     const { declarations } = parsedInfo;
 
     // Created with the first extraction, so files without any are returned untouched
@@ -870,14 +881,16 @@ export function ecij(configuration?: Configuration | null): Plugin {
       // so there the stylesheet is only imported once that module has been transformed.
       // Loading a module whose transform waits for this one would never finish, which
       // happens when modules interpolate each other's class names. Its stylesheet is then
-      // not registered yet, but values come from the module's parse either way.
-      if (!isWaitingFor(id, filePath)) {
-        pendingLoads.set(filePath, id);
+      // not registered yet, but values come from the module's parse either way. Transforms are
+      // identified by their module IDs, queries included, like the modules they load, so that a
+      // cycle through a module whose ID has a query is recognized too.
+      if (!isWaitingFor(id, moduleId)) {
+        pendingLoads.set(moduleId, id);
 
         try {
           await context.load(resolvedId);
         } finally {
-          pendingLoads.delete(filePath);
+          pendingLoads.delete(moduleId);
         }
       }
 
@@ -1232,6 +1245,7 @@ export function ecij(configuration?: Configuration | null): Plugin {
         const { magicString, cssContent, stylesheetDependencies } = await extractCssFromCode(
           this,
           code,
+          id,
           cleanId,
           meta,
         );

@@ -1,4 +1,4 @@
-import { appendFile, cp, mkdtempDisposable, writeFile } from 'node:fs/promises';
+import { appendFile, cp, mkdtempDisposable, readFile, writeFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { cwd } from 'node:process';
 
@@ -2933,4 +2933,124 @@ test("build modules that interpolate each other's class names", async () => {
     }/*$vite$:1*/"
   `);
   expect(result.logs).toMatchInlineSnapshot(`[]`);
+});
+
+// A transform recognizes the modules whose transforms wait for it by their module IDs, queries
+// included, so it does not wait for them in turn
+test('build modules whose IDs have queries and that wait for each other', async () => {
+  // Load the modules whose IDs have a `?variant` query from their files
+  const options: InputOptions = {
+    plugins: {
+      name: 'query-variants',
+      load: {
+        filter: { id: /\?variant$/ },
+        handler: async (id) => ({
+          code: await readFile(id.slice(0, id.indexOf('?')), 'utf8'),
+          moduleType: 'ts',
+        }),
+      },
+    },
+  };
+
+  // Modules that interpolate each other's values
+  const cycle = await bundleWithRolldown('./test/fixtures/query-ids/cycle-a.ts?variant', options);
+
+  expect(cycle.chunk.code).toMatchInlineSnapshot(`
+    "// test/fixtures/query-ids/cycle-a.ts?variant
+    const aValue = "blue";
+    const cycleClass = (() => "css-244566dc")();
+    export { aValue, cycleClass };
+    "
+  `);
+  expect(cycle.stylesheets).toMatchInlineSnapshot(`
+    [
+      ".css-244566dc {
+      color: green;
+    }",
+    ]
+  `);
+  expect(cycle.logs).toMatchInlineSnapshot(`
+    [
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": " 9: // modules whose IDs have queries are unknown → NOT extracted
+    10: export const bClass = css\`
+    11:   color: \${aValue};
+                   ^
+    12: \`;",
+        "hook": "transform",
+        "id": "test/fixtures/query-ids/cycle-b.ts",
+        "loc": {
+          "column": 11,
+          "file": "test/fixtures/query-ids/cycle-b.ts",
+          "line": 11,
+        },
+        "message": "skipped CSS extraction — could not resolve "aValue" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 381,
+      },
+    ]
+  `);
+});
+
+test('read the values of a file from its own module, not from those whose IDs have queries', async () => {
+  // Load a `?red` variant of tokens.ts, whose code differs from that of the file, and which imports
+  // from ecij, so that ecij transforms it
+  const result = await bundleWithRolldown('./test/fixtures/query-ids/variant.ts', {
+    plugins: {
+      name: 'red-variant',
+      load: {
+        filter: { id: /\?red$/ },
+        handler: () => ({
+          code: "import { css } from 'ecij';\nexport const color = 'red';\n",
+          moduleType: 'ts',
+        }),
+      },
+    },
+  });
+
+  expect(result.chunk.code).toMatchInlineSnapshot(`
+    "// index.js
+    function css() {
+    	throw new Error("css\`\` should have been transformed by the ecij plugin");
+    }
+    // test/fixtures/query-ids/variant.ts
+    const redClass = css\`
+      color: \${"red"};
+    \`;
+    const blueClass = (() => "css-f77176f5")();
+    export { blueClass, redClass };
+    "
+  `);
+  expect(result.stylesheets).toMatchInlineSnapshot(`
+    [
+      ".css-f77176f5 {
+      color: blue;
+    }",
+    ]
+  `);
+  expect(result.logs).toMatchInlineSnapshot(`
+    [
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": " 8: // queries are unknown → NOT extracted
+     9: export const redClass = css\`
+    10:   color: \${redColor};
+                   ^
+    11: \`;",
+        "hook": "transform",
+        "id": "test/fixtures/query-ids/variant.ts",
+        "loc": {
+          "column": 11,
+          "file": "test/fixtures/query-ids/variant.ts",
+          "line": 10,
+        },
+        "message": "skipped CSS extraction — could not resolve "redColor" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 369,
+      },
+    ]
+  `);
 });
