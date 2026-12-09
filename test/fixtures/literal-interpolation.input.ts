@@ -1,6 +1,6 @@
 import { css } from 'ecij';
 
-import { fontSize, fontWeight } from './imported-literals';
+import { fontSize, fontWeight, inset } from './imported-literals';
 
 // Inline string literal
 export const stringLiteralClass = css`
@@ -69,12 +69,13 @@ export const plusBigIntClass = css`
   order: ${plusBigInt};
 `;
 
-// Template literals, once their interpolations resolve
+// Template literals, once their interpolations resolve, even several times from the same import
 const border = `${gap}px solid ${baseColor}`;
 export const templateLiteralClass = css`
   color: ${`blue`};
   border: ${border};
   font: ${`${fontWeight} ${fontSize}px serif`};
+  inset: ${`${inset}px ${inset}px`};
 `;
 
 // Template literals with interpolations that do not resolve → NOT extracted
