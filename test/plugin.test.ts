@@ -103,6 +103,7 @@ async function bundleWithRolldown(
     ...options,
     input,
     plugins: [
+      options?.plugins,
       ecij(),
       {
         name: 'stylesheets-as-side-effects',
@@ -1149,6 +1150,90 @@ test('resolve the supported import and export forms, and skip the others', async
         "plugin": "ecij",
         "pluginCode": "UNRESOLVED_INTERPOLATION",
         "pos": 1094,
+      },
+    ]
+  `);
+});
+
+test('leave the values of external and virtual modules unresolved', async () => {
+  const { chunk, stylesheets, logs } = await bundleWithRolldown(
+    './test/fixtures/unknown-modules.input.ts',
+    {
+      external: ['external-tokens'],
+      plugins: [
+        {
+          name: 'virtual-icons',
+          resolveId: {
+            filter: { id: /^virtual:icons$/ },
+            handler: (id) => `\0${id}`,
+          },
+          load: {
+            filter: { id: /^\0virtual:icons$/ },
+            handler: () => "export const icon = 'star';",
+          },
+        },
+      ],
+    },
+  );
+
+  expect(chunk.code).toMatchInlineSnapshot(`
+    "import { fromExternal } from "external-tokens";
+    // index.js
+    function css() {
+    	throw new Error("css\`\` should have been transformed by the ecij plugin");
+    }
+    // \\0virtual:icons
+    const icon = "star";
+    // test/fixtures/unknown-modules.input.ts
+    const externalClass = css\`
+      color: \${fromExternal};
+    \`;
+    const virtualClass = css\`
+      content: \${icon};
+    \`;
+    export { externalClass, virtualClass };
+    "
+  `);
+  expect(stylesheets).toMatchInlineSnapshot(`[]`);
+  expect(logs).toMatchInlineSnapshot(`
+    [
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": " 7: // The values of external modules, which are not part of the build, are unknown → NOT extracted
+     8: export const externalClass = css\`
+     9:   color: \${fromExternal};
+                   ^
+    10: \`;",
+        "hook": "transform",
+        "id": "test/fixtures/unknown-modules.input.ts",
+        "loc": {
+          "column": 11,
+          "file": "test/fixtures/unknown-modules.input.ts",
+          "line": 9,
+        },
+        "message": "skipped CSS extraction — could not resolve "fromExternal" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 381,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "12: // So are those of modules without a file, like virtual modules → NOT extracted
+    13: export const virtualClass = css\`
+    14:   content: \${icon};
+                     ^
+    15: \`;",
+        "hook": "transform",
+        "id": "test/fixtures/unknown-modules.input.ts",
+        "loc": {
+          "column": 13,
+          "file": "test/fixtures/unknown-modules.input.ts",
+          "line": 14,
+        },
+        "message": "skipped CSS extraction — could not resolve "icon" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 526,
       },
     ]
   `);

@@ -165,6 +165,8 @@ export const buttonClassname = css`
 
 Parentheses and TypeScript's type assertions, like `as`, `satisfies`, and `!`, keep the value they wrap, so `export const spacing = 8 as const` resolves too.
 
+The values of external modules, which are not part of the build, are not resolved, nor are those of modules without a file, like virtual modules.
+
 `let` and `var` bindings, parameters, and destructured bindings are never resolved, but they still shadow outer bindings of the same name.
 
 Any other interpolation, like a call, a ternary, an object property, a boolean, an identifier that does not resolve, or a signed value that is not a number, causes the whole ` css`` ` block to be skipped with a warning (`COMPLEX_INTERPOLATION` or `UNRESOLVED_INTERPOLATION`). The runtime `css` call is left in place, so the mistake fails loudly instead of silently shipping broken styles. Its class name still resolves in the blocks that interpolate it, so only the block that failed is skipped.

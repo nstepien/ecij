@@ -590,7 +590,7 @@ export function ecij(configuration?: Configuration | null): Plugin {
    *
    * Key: module ID, Value: parse of the module
    */
-  const parsedFileInfoCache = new Map<string, MaybePromise<ParsedFileInfo>>();
+  const parsedFileInfoCache = new Map<string, MaybePromise<ParsedFileInfo | undefined>>();
 
   /**
    * Generated CSS module IDs for each source file, imported ahead of the stylesheet of any
@@ -757,14 +757,15 @@ export function ecij(configuration?: Configuration | null): Plugin {
   }
 
   /**
-   * The parse of a module that values are imported from, cached or read from disk. The parse of
-   * the file is cached while it is pending: the transforms of the modules importing it run
-   * concurrently, so they would otherwise all miss the cache, and each read and parse the file.
+   * The parse of a module that values are imported from, cached or read from disk, unless it has
+   * no file. The parse of the file is cached while it is pending: the transforms of the modules
+   * importing it run concurrently, so they would otherwise all miss the cache, and each read and
+   * parse the file.
    */
   function loadParsedFile(
     context: TransformPluginContext,
     filePath: string,
-  ): MaybePromise<ParsedFileInfo> {
+  ): MaybePromise<ParsedFileInfo | undefined> {
     let parsedInfo = parsedFileInfoCache.get(filePath);
 
     if (parsedInfo === undefined) {
@@ -778,8 +779,19 @@ export function ecij(configuration?: Configuration | null): Plugin {
   async function readParsedFile(
     context: TransformPluginContext,
     filePath: string,
-  ): Promise<ParsedFileInfo> {
-    return parseFile(filePath, await context.fs.readFile(filePath, { encoding: 'utf8' }));
+  ): Promise<ParsedFileInfo | undefined> {
+    let code;
+
+    try {
+      code = await context.fs.readFile(filePath, { encoding: 'utf8' });
+    } catch {
+      // The values of modules without a file, like virtual modules, are unknown. Their code is not
+      // parsed instead, as Vite's dev server does not provide it, and they would only resolve in
+      // builds.
+      return;
+    }
+
+    return parseFile(filePath, code);
   }
 
   /**
@@ -838,7 +850,8 @@ export function ecij(configuration?: Configuration | null): Plugin {
     async function resolveImportedModule(source: string, importer: string) {
       // Resolve the import path relative to the importer
       const resolvedId = await context.resolve(source, importer);
-      if (resolvedId == null) return;
+      // External modules are not part of the build, so their exports are only known at runtime
+      if (resolvedId == null || resolvedId.external) return;
 
       const { id } = resolvedId;
 
