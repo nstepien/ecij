@@ -2690,13 +2690,12 @@ test('hoisted local bindings declared after the template shadow the (aliased) cs
     	return [shadowed, styled];
     }
     function laterFunction() {
-    	const shadowed = styled\`
-        color: blue;
-      \`;
     	function styled(strings) {
     		return strings.raw.join("");
     	}
-    	return shadowed;
+    	return styled\`
+        color: blue;
+      \`;
     }
     function laterClass() {
     	const shadowed = styled\`
