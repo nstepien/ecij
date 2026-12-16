@@ -2692,9 +2692,9 @@ test('hoisted local bindings declared after the template shadow the (aliased) cs
     	function styled(strings) {
     		return strings.raw.join("");
     	}
-    	return styled\`
+    	return [styled\`
         color: blue;
-      \`;
+      \`, styled];
     }
     function laterClass() {
     	const shadowed = styled\`
@@ -2720,7 +2720,7 @@ test('hoisted local bindings declared after the template shadow the (aliased) cs
     	const extracted = "css-3fbc0559";
     	{
     		const styled = String.raw;
-    		console.log(styled\`nested\`);
+    		console.log(styled\`nested\`, styled);
     	}
     	return extracted;
     }
