@@ -1119,19 +1119,10 @@ export function ecij(configuration?: Configuration | null): Plugin {
       // so an accurate sourcemap can be generated for the edits
       magicString ??= meta.magicString ?? new RolldownMagicString(code);
 
-      // Emit each class name as an IIFE instead of a literal to prevent issues with tree-shaking
-      // (see inlineConst tests): `optimization.inlineConst` inlines string and template literal
-      // constants, and once all used exports of a `sideEffects: false` module are inlined, the
-      // module is dropped along with its stylesheet import. Rolldown does not evaluate calls as
-      // constants, yet still treats the IIFE as side-effect-free, and minifiers fold it back to a
-      // plain string. Do not annotate it with `@__PURE__`: terser does not inline annotated IIFEs.
-      // Rolldown 1.3.1 keeps the module that declares an inlined constant, but with an
-      // `inlineConst.pass` of 2 or more, it still drops a stylesheet when another module composes
-      // or aliases the class name: https://github.com/rolldown/rolldown/issues/12035
-      // Related upstream issues (Vite's own CSS Modules lose their CSS the same way):
-      // https://github.com/vitejs/vite/issues/22344
-      // https://github.com/rolldown/rolldown/issues/8100
-      magicString.overwrite(node.start, node.end, `(() => ${JSON.stringify(className)})()`);
+      // `optimization.inlineConst` inlines the class name into the modules that import it, which
+      // can leave a `sideEffects: false` module without a used export. Rolldown 1.5 still keeps
+      // its stylesheet import then, older versions drop it (see the inlineConst tests).
+      magicString.overwrite(node.start, node.end, JSON.stringify(className));
 
       templateCss = templateCss.trim();
 
@@ -1286,7 +1277,7 @@ export function ecij(configuration?: Configuration | null): Plugin {
         }
 
         // Rolldown provides a magic string and generates the sourcemap natively. Vite only forwards
-        // it in builds, from Vite 8.4, so its dev server and older builds go through the fallback.
+        // it in builds, so its dev server goes through the fallback.
         if (meta.magicString) {
           return { code: meta.magicString };
         }
