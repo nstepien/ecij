@@ -165,7 +165,7 @@ export const buttonClassname = css`
 
 Parentheses and TypeScript's type assertions, like `as`, `satisfies`, and `!`, keep the value they wrap, so `export const spacing = 8 as const` resolves too.
 
-The values of external modules, which are not part of the build, are not resolved, nor are those of modules without a file of their own, like virtual modules and modules whose IDs have queries.
+Imports are followed through the modules that export them again, including barrel files with `export *`. Like in JS, a name that several modules of `export *` export from different declarations is ambiguous, so it is not resolved. Neither are the values of external modules, which are not part of the build, nor those of modules without a file of their own, like virtual modules and modules whose IDs have queries. `export *` skips these modules, so a name that one of them also exports is not ambiguous.
 
 `let` and `var` bindings, parameters, and destructured bindings are never resolved, but they still shadow outer bindings of the same name.
 
@@ -197,7 +197,3 @@ npm test
 # Update test snapshots
 npm test -- -u
 ```
-
-## TODO
-
-- Full import/export handling (`export * from` re-exports)
