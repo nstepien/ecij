@@ -195,13 +195,13 @@ test('comprehensive CSS-in-JS patterns', async () => {
   // - Inline CSS (not assigned to a variable)
   expect(result.js).toMatchInlineSnapshot(`
     "// test/fixtures/comprehensive.input.ts
-    var buttonClass = (() => "css-39ccb25d")();
-    var primaryClass = (() => "css-7a998145")();
-    var secondaryClass = (() => "css-6c03a746")();
-    var importedClass = (() => "css-4f842925")();
-    var nestedClass = (() => "css-234be203")();
+    var buttonClass = "css-39ccb25d";
+    var primaryClass = "css-7a998145";
+    var secondaryClass = "css-6c03a746";
+    var importedClass = "css-4f842925";
+    var nestedClass = "css-234be203";
     function getButtonClass() {
-    	return (() => "css-6c89bbd7")();
+    	return "css-6c89bbd7";
     }
     export { buttonClass, getButtonClass, importedClass, nestedClass, primaryClass, secondaryClass };"
   `);
@@ -296,7 +296,7 @@ test('emit sourcemaps for transformed modules without sourcemap warnings', async
   });
 });
 
-// Vite only forwards `meta.magicString` to transform hooks in builds, since Vite 8.4,
+// Vite only forwards `meta.magicString` to transform hooks in builds,
 // so the dev server covers the sourcemap that the plugin generates itself
 test('emit sourcemaps for transformed modules in the Vite dev server', async () => {
   await using server = await createDevServer('./test/fixtures');
@@ -332,13 +332,13 @@ test('support plain Rolldown builds', async () => {
   expect(logs).toMatchInlineSnapshot(`[]`);
   expect(chunk.code).toMatchInlineSnapshot(`
     "// test/fixtures/comprehensive.input.ts
-    const buttonClass = (() => "css-39ccb25d")();
-    const primaryClass = (() => "css-7a998145")();
-    const secondaryClass = (() => "css-6c03a746")();
-    const importedClass = (() => "css-4f842925")();
-    const nestedClass = (() => "css-234be203")();
+    const buttonClass = "css-39ccb25d";
+    const primaryClass = "css-7a998145";
+    const secondaryClass = "css-6c03a746";
+    const importedClass = "css-4f842925";
+    const nestedClass = "css-234be203";
     function getButtonClass() {
-    	return (() => "css-6c89bbd7")();
+    	return "css-6c89bbd7";
     }
     export { buttonClass, getButtonClass, importedClass, nestedClass, primaryClass, secondaryClass };
 
@@ -385,7 +385,7 @@ test('parse modules as the language Rolldown assigned them', async () => {
   expect(logs).toMatchInlineSnapshot(`[]`);
   expect(chunk.code).toMatchInlineSnapshot(`
     "// test/fixtures/jsx.input.js
-    const buttonClass = (() => "css-0327dad9")();
+    const buttonClass = "css-0327dad9";
     function Button() {
     	return /* @__PURE__ */ React.createElement("button", { className: buttonClass });
     }
@@ -501,9 +501,9 @@ test('generate hash based on file path relative to root and file name to avoid n
 
   expect(result.js).toMatchInlineSnapshot(`
     "// test/fixtures/identical-first.ts
-    var myClass = (() => "css-3f848070")();
+    var myClass = "css-3f848070";
     // test/fixtures/identical-second.ts
-    var myClass$1 = (() => "css-5a57e4d1")();
+    var myClass$1 = "css-5a57e4d1";
     export { myClass as firstClass, myClass$1 as secondClass };"
   `);
   expect(result.css).toMatchInlineSnapshot(`
@@ -555,7 +555,7 @@ test('extract CSS from modules that import css without spaces, like minified one
 
   expect(result.js).toMatchInlineSnapshot(`
     "// test/fixtures/minified-import.input.js
-    var minifiedClass = (() => "css-20cd072c")();
+    var minifiedClass = "css-20cd072c";
     export { minifiedClass };"
   `);
   expect(result.css).toMatchInlineSnapshot(`
@@ -589,7 +589,7 @@ test('skip css blocks with complex interpolations', async () => {
     var signedUnresolvedIdentifierClass = css\`
       margin: \${-unknownVariable}px;
     \`;
-    var composedClass = (() => "css-b3fbc265")();
+    var composedClass = "css-b3fbc265";
     export { composedClass, dynamicClass, signedDynamicClass, signedUnresolvedIdentifierClass, unresolvedIdentifierClass };"
   `);
 
@@ -697,25 +697,25 @@ test('inline string and number literal interpolations', async () => {
     	throw new Error("css\`\` should have been transformed by the ecij plugin");
     }
     // test/fixtures/literal-interpolation.input.ts
-    var stringLiteralClass = (() => "css-1c8f4a51")();
-    var numberLiteralClass = (() => "css-25b58437")();
+    var stringLiteralClass = "css-1c8f4a51";
+    var numberLiteralClass = "css-25b58437";
     var baseColor = "red";
-    var mixedClass = (() => "css-0a775b56")();
-    var negativeNumberClass = (() => "css-f5d083cc")();
-    var unaryPlusClass = (() => "css-3924bbbe")();
-    var signedConstClass = (() => "css-2cff9334")();
-    var signedValueClass = (() => "css-58f3dce7")();
+    var mixedClass = "css-0a775b56";
+    var negativeNumberClass = "css-f5d083cc";
+    var unaryPlusClass = "css-3924bbbe";
+    var signedConstClass = "css-2cff9334";
+    var signedValueClass = "css-58f3dce7";
     var signedStringClass = css\`
       margin: \${-baseColor}px;
     \`;
     var bitwiseNotClass = css\`
       margin: \${-5}px;
     \`;
-    var bigIntClass = (() => "css-ff3598eb")();
+    var bigIntClass = "css-ff3598eb";
     var plusBigIntClass = css\`
       order: \${+1n};
     \`;
-    var templateLiteralClass = (() => "css-fb9bf175")();
+    var templateLiteralClass = "css-fb9bf175";
     var unresolvedTemplateLiteralClass = css\`
       margin: \${\`truepx\`};
     \`;
@@ -889,7 +889,7 @@ test('resolve values wrapped in parentheses or type assertions', async () => {
     	throw new Error("css\`\` should have been transformed by the ecij plugin");
     }
     // test/fixtures/wrapped-interpolation.input.ts
-    const wrappedClass = (() => "css-03798772")();
+    const wrappedClass = "css-03798772";
     const wrappedUnresolvedClass = css\`
       color: \${unknownValue};
     \`;
@@ -943,12 +943,12 @@ test('resolve const bindings of other const bindings', async () => {
     	throw new Error("css\`\` should have been transformed by the ecij plugin");
     }
     // test/fixtures/const-alias.input.ts
-    var aliasedValueClass = (() => "css-5c4bfb3e")();
-    var aliasedClassNameClass = (() => "css-c73dd446")();
+    var aliasedValueClass = "css-5c4bfb3e";
+    var aliasedClassNameClass = "css-c73dd446";
     function scopedAliases() {
-    	return (() => "css-7d10eee0")();
+    	return "css-7d10eee0";
     }
-    var importedAliasesClass = (() => "css-3c49bc26")();
+    var importedAliasesClass = "css-3c49bc26";
     function unresolvedAlias() {
     	return css\`
         color: \${"blue"};
@@ -1053,12 +1053,12 @@ test('resolve the supported import and export forms, and skip the others', async
     // test/fixtures/import-forms-helper.ts
     var { destructured } = { destructured: "navy" };
     // test/fixtures/import-forms.input.ts
-    var stringNameClass = (() => "css-3dcf2108")();
-    var defaultImportsClass = (() => "css-fa575357")();
-    var typedModuleClass = (() => "css-d28f7ebe")();
-    var reexportedImportsClass = (() => "css-4abd566b")();
-    var reexportClass = (() => "css-401399c9")();
-    var namespaceImportClass = (() => "css-5da77f95")();
+    var stringNameClass = "css-3dcf2108";
+    var defaultImportsClass = "css-fa575357";
+    var typedModuleClass = "css-d28f7ebe";
+    var reexportedImportsClass = "css-4abd566b";
+    var reexportClass = "css-401399c9";
+    var namespaceImportClass = "css-5da77f95";
     var destructuredExportClass = css\`
       color: \${destructured};
     \`;
@@ -1267,13 +1267,13 @@ test('resolve the members of namespace imports', async () => {
     });
     var width = 40.123;
     var backgroundColor = "white";
-    var redClass = (() => "css-348273b1")();
+    var redClass = "css-348273b1";
     // test/fixtures/namespace-imports.input.ts
-    var memberClass = (() => "css-cb417e87")();
-    var exportedNamespaceClass = (() => "css-e0868db1")();
-    var reexportedNamespaceClass = (() => "css-b6b045b1")();
-    var reexportedMemberClass = (() => "css-a3f76bd8")();
-    var aliasedNamespaceClass = (() => "css-f2dc9625")();
+    var memberClass = "css-cb417e87";
+    var exportedNamespaceClass = "css-e0868db1";
+    var reexportedNamespaceClass = "css-b6b045b1";
+    var reexportedMemberClass = "css-a3f76bd8";
+    var aliasedNamespaceClass = "css-f2dc9625";
     var namespaceValueClass = css\`
       color: \${imported_style_exports};
     \`;
@@ -1443,7 +1443,7 @@ test('skip empty css blocks', async () => {
 
   expect(result.js).toMatchInlineSnapshot(`
     "// test/fixtures/empty-css.input.ts
-    var emptyClass = (() => "css-f993173e")();
+    var emptyClass = "css-f993173e";
     export { emptyClass };"
   `);
 
@@ -1462,81 +1462,80 @@ test('variable scoping and shadowing', async () => {
     	throw new Error("css\`\` should have been transformed by the ecij plugin");
     }
     // test/fixtures/scoping.input.ts
-    var topLevelStyle = (() => "css-0195f7e3")();
+    var topLevelStyle = "css-0195f7e3";
     function functionShadow() {
-    	return (() => "css-411204c9")();
+    	return "css-411204c9";
     }
-    var afterFunctionShadow = (() => "css-8a8b8960")();
+    var afterFunctionShadow = "css-8a8b8960";
     function level1() {
     	function level2() {
     		function level3() {
-    			return (() => "css-659695df")();
+    			return "css-659695df";
     		}
     		return {
-    			l2style: (() => "css-3d6fa251")(),
+    			l2style: "css-3d6fa251",
     			level3: level3()
     		};
     	}
     	return {
-    		l1style: (() => "css-cde0a254")(),
+    		l1style: "css-cde0a254",
     		level2: level2()
     	};
     }
-    var afterNestedFunctions = (() => "css-99472906")();
+    var afterNestedFunctions = "css-99472906";
     var arrowShadow = () => {
-    	return (() => "css-17f33205")();
+    	return "css-17f33205";
     };
-    var afterArrowShadow = (() => "css-51830571")();
+    var afterArrowShadow = "css-51830571";
     function blockScope() {
-    	const beforeBlock = (() => "css-ccba37a0")();
-    	console.log((() => "css-6735f3b4")());
+    	const beforeBlock = "css-ccba37a0";
+    	console.log("css-6735f3b4");
     	return {
     		beforeBlock,
-    		afterBlock: (() => "css-65e6a255")()
+    		afterBlock: "css-65e6a255"
     	};
     }
     function shadowsImport() {
-    	return (() => "css-225f18cd")();
+    	return "css-225f18cd";
     }
-    var usesImport = (() => "css-61cf5dea")();
-    var usesImportedClass = (() => "css-4d5166f1")();
+    var usesImport = "css-61cf5dea";
+    var usesImportedClass = "css-4d5166f1";
     function shadowsCssClass() {
-    	(() => "css-391f07e4")();
-    	return (() => "css-9ce6da78")();
+    	return "css-9ce6da78";
     }
-    var usesBaseClass = (() => "css-ffc7c674")();
+    var usesBaseClass = "css-ffc7c674";
     function varDeclaration() {
     	return css\`
         color: \${"magenta"};
       \`;
     }
-    var afterVarDecl = (() => "css-5519aacd")();
+    var afterVarDecl = "css-5519aacd";
     function multiShadow() {
-    	return (() => "css-6946e38a")();
+    	return "css-6946e38a";
     }
-    var afterMultiShadow = (() => "css-dd6f0f89")();
+    var afterMultiShadow = "css-dd6f0f89";
     function sequentialBlocks() {
-    	console.log((() => "css-4156e44e")());
-    	console.log((() => "css-1890c5b2")());
-    	return (() => "css-980c7373")();
+    	console.log("css-4156e44e");
+    	console.log("css-1890c5b2");
+    	return "css-980c7373";
     }
     function deeplyNested() {
     	const outerFn = () => {
     		function inner() {
-    			console.log((() => "css-81becece")());
-    			return (() => "css-5866845a")();
+    			console.log("css-81becece");
+    			return "css-5866845a";
     		}
     		return {
-    			arrowStyle: (() => "css-92f15a0f")(),
+    			arrowStyle: "css-92f15a0f",
     			inner: inner()
     		};
     	};
     	return {
-    		outerStyle: (() => "css-373046c6")(),
+    		outerStyle: "css-373046c6",
     		outerFn: outerFn()
     	};
     }
-    var finalModuleStyle = (() => "css-157eeb32")();
+    var finalModuleStyle = "css-157eeb32";
     export { afterArrowShadow, afterFunctionShadow, afterMultiShadow, afterNestedFunctions, afterVarDecl, arrowShadow, blockScope, deeplyNested, finalModuleStyle, functionShadow, level1, multiShadow, sequentialBlocks, shadowsCssClass, shadowsImport, topLevelStyle, usesBaseClass, usesImport, usesImportedClass, varDeclaration };"
   `);
   expect(result.css).toMatchInlineSnapshot(`
@@ -1732,19 +1731,19 @@ test('advanced scoping: function parameters, for-of/in, catch, static blocks', a
       color: \${color};
     \`;
     function paramPartialShadow(color) {
-    	return (() => "css-72a8e6d6")();
+    	return "css-72a8e6d6";
     }
     function forOfShadow() {
     	for (const color of ["blue", "green"]) console.log(css\`
           color: \${color};
         \`);
-    	return (() => "css-6243fe14")();
+    	return "css-6243fe14";
     }
     function forInShadow() {
     	for (const color in { blue: 1 }) console.log(css\`
           color: \${color};
         \`);
-    	return (() => "css-330916ac")();
+    	return "css-330916ac";
     }
     function catchShadow() {
     	try {
@@ -1754,7 +1753,7 @@ test('advanced scoping: function parameters, for-of/in, catch, static blocks', a
           color: \${color};
         \`);
     	}
-    	return (() => "css-a30d4f0f")();
+    	return "css-a30d4f0f";
     }
     function letNoInit() {
     	return css\`
@@ -1775,12 +1774,12 @@ test('advanced scoping: function parameters, for-of/in, catch, static blocks', a
     	for (let color = "blue"; color !== "done"; color = "done") console.log(css\`
           color: \${color};
         \`);
-    	return (() => "css-f19ded5e")();
+    	return "css-f19ded5e";
     }
     var MyClass = class MyClass {
     	static style;
     	static {
-    		MyClass.style = (() => "css-5f19011e")();
+    		MyClass.style = "css-5f19011e";
     	}
     };
     function fnDeclShadow() {
@@ -1796,7 +1795,7 @@ test('advanced scoping: function parameters, for-of/in, catch, static blocks', a
       \`;
     }
     function fnExprName() {
-    	return (() => "css-c8fe0069")();
+    	return "css-c8fe0069";
     }
     var fnExprNameInner = function color() {
     	return css\`
@@ -1809,7 +1808,7 @@ test('advanced scoping: function parameters, for-of/in, catch, static blocks', a
       \`;
     };
     var classExprName = class color {};
-    var afterClassExpr = (() => "css-9c55bf3b")();
+    var afterClassExpr = "css-9c55bf3b";
     function arrayDestructuring() {
     	const [color] = ["blue"];
     	return css\`
@@ -1826,7 +1825,7 @@ test('advanced scoping: function parameters, for-of/in, catch, static blocks', a
     	for (const [color] of [["blue"]]) console.log(css\`
           color: \${color};
         \`);
-    	return (() => "css-fd3f8093")();
+    	return "css-fd3f8093";
     }
     function destructuredParam({ color }) {
     	return css\`
@@ -1884,9 +1883,9 @@ test('advanced scoping: function parameters, for-of/in, catch, static blocks', a
     }
     function switchScope(value) {
     	switch (value) {
-    		case "a": console.log((() => "css-9c07daeb")());
+    		case "a": console.log("css-9c07daeb");
     	}
-    	return (() => "css-98764909")();
+    	return "css-98764909";
     }
     function tag(_) {
     	return "";
@@ -1915,14 +1914,14 @@ test('advanced scoping: function parameters, for-of/in, catch, static blocks', a
         color: \${"blue"};
       \`;
     }
-    function defaultParamScope(x = (() => "css-338b1b83")()) {
+    function defaultParamScope(x = "css-338b1b83") {
     	return [x, "blue"];
     }
-    function defaultParamVsBodyVar(className = (() => "css-5a8cc836")()) {
+    function defaultParamVsBodyVar(className = "css-5a8cc836") {
     	return [className, "blue"];
     }
     function varDeclaredTemplates() {
-    	var inBlock = (() => "css-ca8623c4")();
+    	var inBlock = "css-ca8623c4";
     	for (const color of ["green", "purple"]) var inLoop = css\`
           color: \${color};
         \`;
@@ -1935,7 +1934,7 @@ test('advanced scoping: function parameters, for-of/in, catch, static blocks', a
         color: \${color};
       \`;
     }
-    var finalModuleCheck = (() => "css-3e026dbd")();
+    var finalModuleCheck = "css-3e026dbd";
     export { MyClass, afterClassExpr, arrayDestructuring, arrayRestShadow, arrowExprParam, arrowParamShadow, booleanLiteralShadow, catchShadow, classDeclShadow, classExprName, classExprNameInner, defaultParam, defaultParamScope, defaultParamVsBodyVar, destructuredParam, finalModuleCheck, fnDeclShadow, fnExprName, fnExprNameInner, forInShadow, forOfDestructuring, forOfShadow, forStatementShadow, letNoInit, nonCssTaggedShadow, nonLiteralInit, objectDestructuring, objectRestShadow, paramPartialShadow, paramShadow, restParamShadow, stableLet, switchScope, varAfterNestedDeclaration, varDeclaredTemplates, varDestructuringInBlock, varForIn, varForOf, varInBlock };"
   `);
   expect(result.css).toMatchInlineSnapshot(`
@@ -2693,9 +2692,9 @@ test('hoisted local bindings declared after the template shadow the (aliased) cs
     	function styled(strings) {
     		return strings.raw.join("");
     	}
-    	return styled\`
+    	return [styled\`
         color: blue;
-      \`;
+      \`, styled];
     }
     function laterClass() {
     	const shadowed = styled\`
@@ -2718,14 +2717,14 @@ test('hoisted local bindings declared after the template shadow the (aliased) cs
     	return [inner(), styled];
     }
     function nestedBlock() {
-    	const extracted = (() => "css-3fbc0559")();
+    	const extracted = "css-3fbc0559";
     	{
     		const styled = String.raw;
-    		console.log(styled\`nested\`);
+    		console.log(styled\`nested\`, styled);
     	}
     	return extracted;
     }
-    var moduleLevel = (() => "css-cc02a132")();
+    var moduleLevel = "css-cc02a132";
     export { enclosingScope, laterClass, laterConst, laterFunction, laterVar, moduleLevel, nestedBlock, selfReference };"
   `);
   expect(result.css).toMatchInlineSnapshot(`
@@ -2753,7 +2752,7 @@ test('keep the declarations of TypeScript namespaces out of the module scope', a
     	_Theme.accent = "red";
     	_Theme.css = String.raw;
     })(Theme || (Theme = {}));
-    const moduleClass = (() => "css-0d370730")();
+    const moduleClass = "css-0d370730";
     export { Theme, moduleClass };
     "
   `);
@@ -2767,8 +2766,8 @@ test('keep the declarations of TypeScript namespaces out of the module scope', a
   expect(logs).toMatchInlineSnapshot(`[]`);
 });
 
-// Inlining the class names would leave the module they were declared in without any used export,
-// dropping it along with its stylesheet, so the plugin emits class names that cannot be inlined
+// Inlining the class names leaves the module they were declared in without any used export, and
+// Rolldown versions before 1.5 drop it along with its stylesheet
 test.for([true, { mode: 'all' }] as const)(
   'support rolldownOptions.optimization.inlineConst = %o',
   async (inlineConst) => {
@@ -2783,7 +2782,7 @@ test.for([true, { mode: 'all' }] as const)(
 
     expect(result.js).toMatchInlineSnapshot(`
       "// test/fixtures/inline-const.ts
-      console.log((() => "css-90f511d6")());"
+      console.log("css-90f511d6");"
     `);
     expect(result.css).toMatchInlineSnapshot(`
       ".css-90f511d6 {
@@ -2807,7 +2806,7 @@ test('keep extracted CSS when class names are inlined through a barrel', async (
 
   expect(result.js).toMatchInlineSnapshot(`
     "// test/fixtures/inline-const-barrel.ts
-    console.log((() => "css-90f511d6")());"
+    console.log("css-90f511d6");"
   `);
   expect(result.css).toMatchInlineSnapshot(`
     ".css-90f511d6 {
@@ -2841,8 +2840,8 @@ test('keep extracted CSS when class names are inlined through a barrel', async (
   `);
 });
 
-// From the second pass, Rolldown would also inline a class name composed in another module, and
-// drop both modules along with the stylesheet, even in versions that keep the declaring module
+// From the second pass, Rolldown also inlines a class name composed in another module, which
+// dropped both modules along with the stylesheet before Rolldown 1.5
 test('keep extracted CSS when class names composed in another module are inlined', async () => {
   const fixturePath = './test/fixtures/inline-const-composed.ts';
   const result = await buildWithPlugin(fixturePath, undefined, {
@@ -2854,38 +2853,14 @@ test('keep extracted CSS when class names composed in another module are inlined
   });
 
   expect(result.js).toMatchInlineSnapshot(`
-    "// test/fixtures/composed-class-name.ts
-    var selectedClass = \`\${(() => "css-90f511d6")()} selected\`;
-    // test/fixtures/inline-const-composed.ts
-    console.log(selectedClass);"
+    "// test/fixtures/inline-const-composed.ts
+    console.log("css-90f511d6 selected");"
   `);
   expect(result.css).toMatchInlineSnapshot(`
     ".css-90f511d6 {
       border: 1px solid blue;
       padding: 10px;
     }/*$vite$:1*/"
-  `);
-  expect(result.logs).toMatchInlineSnapshot(`[]`);
-});
-
-test('fold class names back into plain strings when minifying', async () => {
-  const fixturePath = './test/fixtures/inline-const.ts';
-  const result = await buildWithPlugin(fixturePath, undefined, {
-    minify: true,
-    rolldownOptions: {
-      optimization: {
-        inlineConst: true,
-      },
-    },
-  });
-
-  expect(result.js).toMatchInlineSnapshot(`
-    "// test/fixtures/inline-const.ts
-    console.log("css-90f511d6");"
-  `);
-  expect(result.css).toMatchInlineSnapshot(`
-    ".css-90f511d6{border:1px solid #00f;padding:10px}
-    /*$vite$:1*/"
   `);
   expect(result.logs).toMatchInlineSnapshot(`[]`);
 });
@@ -2898,7 +2873,7 @@ test('classPrefix setting', async () => {
 
   expect(result.js).toMatchInlineSnapshot(`
     "// test/fixtures/basic.input.ts
-    var basicClass = (() => "custom_90f511d6")();
+    var basicClass = "custom_90f511d6";
     export { basicClass };"
   `);
   expect(result.css).toMatchInlineSnapshot(`
@@ -2917,7 +2892,7 @@ test("build modules that interpolate each other's class names", async () => {
 
   expect(result.js).toMatchInlineSnapshot(`
     "// test/fixtures/cycle-a.ts
-    var aClass = (() => "css-61fbc555")();
+    var aClass = "css-61fbc555";
     export { aClass };"
   `);
   expect(result.css).toMatchInlineSnapshot(`
@@ -2957,7 +2932,7 @@ test('build modules whose IDs have queries and that wait for each other', async 
   expect(cycle.chunk.code).toMatchInlineSnapshot(`
     "// test/fixtures/query-ids/cycle-a.ts?variant
     const aValue = "blue";
-    const cycleClass = (() => "css-244566dc")();
+    const cycleClass = "css-244566dc";
     export { aValue, cycleClass };
     "
   `);
@@ -3018,7 +2993,7 @@ test('read the values of a file from its own module, not from those whose IDs ha
     const redClass = css\`
       color: \${"red"};
     \`;
-    const blueClass = (() => "css-f77176f5")();
+    const blueClass = "css-f77176f5";
     export { blueClass, redClass };
     "
   `);
