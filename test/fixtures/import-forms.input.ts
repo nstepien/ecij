@@ -53,6 +53,11 @@ export const reexportClass = css`
   }
 `;
 
+// So do the names of `export *`
+export const starExportClass = css`
+  width: ${width}px;
+`;
+
 // Members of namespace imports resolve, the default export included
 export const namespaceImportClass = css`
   color: ${helper.default};
@@ -98,9 +103,4 @@ export const typeImportClass = css`
 
 export const typeSpecifierImportClass = css`
   font-weight: ${types.typeSpecifierWeight};
-`;
-
-// Nor `export * from` re-exports → NOT extracted
-export const starExportClass = css`
-  width: ${width}px;
 `;
