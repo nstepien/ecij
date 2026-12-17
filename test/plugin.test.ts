@@ -1052,6 +1052,9 @@ test('resolve the supported import and export forms, and skip the others', async
     var width = 40.123;
     // test/fixtures/import-forms-helper.ts
     var { destructured } = { destructured: "navy" };
+    // test/fixtures/import-forms-types.ts
+    var typeImportSize = fontSize;
+    var typeSpecifierWeight = fontWeight;
     // test/fixtures/import-forms.input.ts
     var stringNameClass = "css-3dcf2108";
     var defaultImportsClass = "css-fa575357";
@@ -1062,10 +1065,28 @@ test('resolve the supported import and export forms, and skip the others', async
     var destructuredExportClass = css\`
       color: \${destructured};
     \`;
+    var typeOnlyExportClass = css\`
+      color: \${void 0};
+    \`;
+    var typeOnlySpecifierClass = css\`
+      color: \${void 0};
+    \`;
+    var typeOnlyReexportClass = css\`
+      font-size: \${void 0}px;
+    \`;
+    var typeOnlyNamespaceClass = css\`
+      font-size: \${(void 0).fontSize}px;
+    \`;
+    var typeImportClass = css\`
+      font-size: \${typeImportSize}px;
+    \`;
+    var typeSpecifierImportClass = css\`
+      font-weight: \${typeSpecifierWeight};
+    \`;
     var starExportClass = css\`
       width: \${width}px;
     \`;
-    export { defaultImportsClass, destructuredExportClass, namespaceImportClass, reexportClass, reexportedImportsClass, starExportClass, stringNameClass, typedModuleClass };"
+    export { defaultImportsClass, destructuredExportClass, namespaceImportClass, reexportClass, reexportedImportsClass, starExportClass, stringNameClass, typeImportClass, typeOnlyExportClass, typeOnlyNamespaceClass, typeOnlyReexportClass, typeOnlySpecifierClass, typeSpecifierImportClass, typedModuleClass };"
   `);
   expect(result.css).toMatchInlineSnapshot(`
     ".css-161357d4 {
@@ -1114,42 +1135,162 @@ test('resolve the supported import and export forms, and skip the others', async
     [
       {
         "code": "PLUGIN_WARNING",
-        "frame": "36: \`;
-    37: export const destructuredExportClass = css\`
-    38:   color: \${destructured};
+        "frame": "37: \`;
+    38: export const destructuredExportClass = css\`
+    39:   color: \${destructured};
                    ^
-    39: \`;
-    40: export const starExportClass = css\`",
+    40: \`;
+    41: export const typeOnlyExportClass = css\`",
         "hook": "transform",
         "id": "test/fixtures/import-forms.input.ts",
         "loc": {
           "column": 11,
           "file": "test/fixtures/import-forms.input.ts",
-          "line": 38,
+          "line": 39,
         },
         "message": "skipped CSS extraction — could not resolve "destructured" to a static string or number",
         "plugin": "ecij",
         "pluginCode": "UNRESOLVED_INTERPOLATION",
-        "pos": 1029,
+        "pos": 1076,
       },
       {
         "code": "PLUGIN_WARNING",
-        "frame": "39: \`;
-    40: export const starExportClass = css\`
-    41:   width: \${width}px;
+        "frame": "40: \`;
+    41: export const typeOnlyExportClass = css\`
+    42:   color: \${types.typeOnlyColor};
                    ^
-    42: \`;",
+    43: \`;
+    44: export const typeOnlySpecifierClass = css\`",
         "hook": "transform",
         "id": "test/fixtures/import-forms.input.ts",
         "loc": {
           "column": 11,
           "file": "test/fixtures/import-forms.input.ts",
-          "line": 41,
+          "line": 42,
+        },
+        "message": "skipped CSS extraction — could not resolve "types.typeOnlyColor" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 1145,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "43: \`;
+    44: export const typeOnlySpecifierClass = css\`
+    45:   color: \${types.typeOnlySpecifierColor};
+                   ^
+    46: \`;
+    47: export const typeOnlyReexportClass = css\`",
+        "hook": "transform",
+        "id": "test/fixtures/import-forms.input.ts",
+        "loc": {
+          "column": 11,
+          "file": "test/fixtures/import-forms.input.ts",
+          "line": 45,
+        },
+        "message": "skipped CSS extraction — could not resolve "types.typeOnlySpecifierColor" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 1224,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "46: \`;
+    47: export const typeOnlyReexportClass = css\`
+    48:   font-size: \${types.typeOnlyReexport}px;
+                       ^
+    49: \`;
+    50: export const typeOnlyNamespaceClass = css\`",
+        "hook": "transform",
+        "id": "test/fixtures/import-forms.input.ts",
+        "loc": {
+          "column": 15,
+          "file": "test/fixtures/import-forms.input.ts",
+          "line": 48,
+        },
+        "message": "skipped CSS extraction — could not resolve "types.typeOnlyReexport" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 1315,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "49: \`;
+    50: export const typeOnlyNamespaceClass = css\`
+    51:   font-size: \${types.typeOnlyNamespace.fontSize}px;
+                       ^
+    52: \`;
+    53: export const typeImportClass = css\`",
+        "hook": "transform",
+        "id": "test/fixtures/import-forms.input.ts",
+        "loc": {
+          "column": 15,
+          "file": "test/fixtures/import-forms.input.ts",
+          "line": 51,
+        },
+        "message": "skipped CSS extraction — could not resolve "types.typeOnlyNamespace.fontSize" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 1403,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "52: \`;
+    53: export const typeImportClass = css\`
+    54:   font-size: \${types.typeImportSize}px;
+                       ^
+    55: \`;
+    56: export const typeSpecifierImportClass = css\`",
+        "hook": "transform",
+        "id": "test/fixtures/import-forms.input.ts",
+        "loc": {
+          "column": 15,
+          "file": "test/fixtures/import-forms.input.ts",
+          "line": 54,
+        },
+        "message": "skipped CSS extraction — could not resolve "types.typeImportSize" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 1494,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "55: \`;
+    56: export const typeSpecifierImportClass = css\`
+    57:   font-weight: \${types.typeSpecifierWeight};
+                         ^
+    58: \`;
+    59: export const starExportClass = css\`",
+        "hook": "transform",
+        "id": "test/fixtures/import-forms.input.ts",
+        "loc": {
+          "column": 17,
+          "file": "test/fixtures/import-forms.input.ts",
+          "line": 57,
+        },
+        "message": "skipped CSS extraction — could not resolve "types.typeSpecifierWeight" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 1584,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "58: \`;
+    59: export const starExportClass = css\`
+    60:   width: \${width}px;
+                   ^
+    61: \`;",
+        "hook": "transform",
+        "id": "test/fixtures/import-forms.input.ts",
+        "loc": {
+          "column": 11,
+          "file": "test/fixtures/import-forms.input.ts",
+          "line": 60,
         },
         "message": "skipped CSS extraction — could not resolve "width" to a static string or number",
         "plugin": "ecij",
         "pluginCode": "UNRESOLVED_INTERPOLATION",
-        "pos": 1094,
+        "pos": 1662,
       },
     ]
   `);

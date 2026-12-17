@@ -655,6 +655,14 @@ export function ecij(configuration?: Configuration | null): Plugin {
         const source = statement.source.value;
 
         for (const specifier of statement.specifiers) {
+          // Type-only imports, like `import type { x }` or `import { type x }`, bind no value
+          if (
+            statement.importKind === 'type' ||
+            (specifier.type === 'ImportSpecifier' && specifier.importKind === 'type')
+          ) {
+            continue;
+          }
+
           rootScope.identifiers.set(
             specifier.local.name,
             specifier.type === 'ImportNamespaceSpecifier'
@@ -668,9 +676,16 @@ export function ecij(configuration?: Configuration | null): Plugin {
           );
         }
       } else if (statement.type === 'ExportNamedDeclaration') {
+        // Type-only exports, like `export type { x }`, types, or `declare` declarations, do not
+        // exist at runtime
+        if (statement.exportKind === 'type') continue;
+
         const { source } = statement;
 
         for (const specifier of statement.specifiers) {
+          // Nor do the type-only specifiers of other exports, like `export { type x }`
+          if (specifier.exportKind === 'type') continue;
+
           const exportedName = nameOf(specifier.exported);
 
           if (source === null) {
@@ -706,6 +721,9 @@ export function ecij(configuration?: Configuration | null): Plugin {
           exportedLocalNames.set('default', DEFAULT_EXPORT_LOCAL_NAME);
         }
       } else if (statement.type === 'ExportAllDeclaration') {
+        // Type-only re-exports, like `export type * as ns from`, do not exist at runtime either
+        if (statement.exportKind === 'type') continue;
+
         // TODO: handle `export * from`
         if (statement.exported === null) continue;
 
