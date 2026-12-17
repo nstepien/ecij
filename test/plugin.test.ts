@@ -3366,12 +3366,11 @@ test('bind the names of TypeScript enums in their scope', async () => {
   `);
 });
 
-test('inject the stylesheet imports after the hashbang and the directive prologue', async () => {
+test('inject the stylesheet imports after the directive prologue', async () => {
   const result = await buildWithPlugin('./test/fixtures/prologue.input.ts');
 
   expect(result.js).toMatchInlineSnapshot(`
-    "#!/usr/bin/env node
-    "use client";
+    ""use client";
     // test/fixtures/prologue.input.ts
     var prologueClass = "css-25cd8d45";
     export { prologueClass };"
@@ -3382,56 +3381,6 @@ test('inject the stylesheet imports after the hashbang and the directive prologu
     }/*$vite$:1*/"
   `);
   expect(result.logs).toMatchInlineSnapshot(`[]`);
-});
-
-test('give the inline scripts of an HTML page class names of their own', async () => {
-  const logs: RolldownLog[] = [];
-  const output = await build({
-    configFile: false,
-    root: './test/fixtures/html-entry',
-    logLevel: 'warn',
-    build: {
-      write: false,
-      minify: false,
-      modulePreload: { polyfill: false },
-      rolldownOptions: {
-        onLog(level, log, handler) {
-          if (log.plugin === 'ecij') {
-            logs.push(normalizeLog(log));
-          } else {
-            handler(level, log);
-          }
-        },
-      },
-    },
-    plugins: [ecij()],
-  });
-
-  if (Array.isArray(output) || !('output' in output)) {
-    throw new Error('Expected a single build output');
-  }
-
-  const chunks = output.output;
-  const js = chunks.find((chunk) => chunk.type === 'chunk')?.code;
-  const css = chunks.find(
-    (chunk): chunk is OutputAsset => chunk.type === 'asset' && chunk.fileName.endsWith('.css'),
-  )?.source;
-
-  expect(js).toMatchInlineSnapshot(`
-    "// test/fixtures/html-entry/index.html?html-proxy&index=0.js
-    document.body.classList.add("css-fabcb113");
-    // test/fixtures/html-entry/index.html?html-proxy&index=1.js
-    document.body.classList.add("css-778bc151");
-    "
-  `);
-  expect(css).toMatchInlineSnapshot(`
-    ".css-fabcb113 {
-      color: red;
-    }.css-778bc151 {
-      color: blue;
-    }"
-  `);
-  expect(logs).toMatchInlineSnapshot(`[]`);
 });
 
 // Inlining the class names leaves the module they were declared in without any used export, and
@@ -3642,13 +3591,13 @@ test('build modules whose IDs have queries and that wait for each other', async 
   expect(cycle.chunk.code).toMatchInlineSnapshot(`
     "// test/fixtures/query-ids/cycle-a.ts?variant
     const aValue = "blue";
-    const cycleClass = "css-71dd6668";
+    const cycleClass = "css-244566dc";
     export { aValue, cycleClass };
     "
   `);
   expect(cycle.stylesheets).toMatchInlineSnapshot(`
     [
-      ".css-71dd6668 {
+      ".css-244566dc {
       color: green;
     }",
     ]

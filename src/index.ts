@@ -121,7 +121,7 @@ interface ParsedFileInfo {
   readonly exportStarSources: readonly string[];
   /** Module-level scope, where the imports and the exported bindings are declared. */
   readonly rootScope: Scope;
-  /** Where the stylesheet imports go: after the hashbang and the directive prologue. */
+  /** Where the stylesheet imports go: after the directive prologue. */
   readonly importInsertionPosition: number;
 }
 
@@ -661,15 +661,8 @@ export function ecij(configuration?: Configuration | null): Plugin {
 
   /**
    * Parses the code of a file and extracts all relevant information in a single pass.
-   *
-   * `classNameId` is the module ID that the class names are hashed from, the file's by default.
    */
-  function parseFile(
-    filePath: string,
-    code: string,
-    lang?: ParseLang,
-    classNameId = filePath,
-  ): ParsedFileInfo {
+  function parseFile(filePath: string, code: string, lang?: ParseLang): ParsedFileInfo {
     // Parse the code as the language the module was assigned, like JSX in a .js file
     const { program } = parseSync(filePath, code, lang === undefined ? undefined : { lang });
     // Scope tracking: root scope for imports and module-level declarations
@@ -680,8 +673,9 @@ export function ecij(configuration?: Configuration | null): Plugin {
     const typeNames = new Set<string>();
     // Names of the namespaces, which exist at runtime, but which the module-level scope leaves out
     const namespaceNames = new Set<string>();
-    // Imports may only follow the hashbang and the directive prologue (`'use client'`), so the
-    // stylesheet imports are injected where the first other statement starts
+    // Imports must follow the directive prologue (`'use client'`), or its directives would become
+    // plain expressions, so the stylesheet imports are injected where the first other statement
+    // starts
     const importInsertionPosition =
       program.body.find(
         (statement) => !(statement.type === 'ExpressionStatement' && statement.directive != null),
@@ -828,7 +822,7 @@ export function ecij(configuration?: Configuration | null): Plugin {
 
     // Convert absolute path to project-relative path and normalize to Unix format
     // to ensure consistent hashes across different build environments (Windows/Unix)
-    const relativePath = relative(PROJECT_ROOT, classNameId).replaceAll('\\', '/');
+    const relativePath = relative(PROJECT_ROOT, filePath).replaceAll('\\', '/');
     const declarations = new Map<TaggedTemplateExpression, Declaration>();
 
     // Every scope is populated now, so tag shadowing can be decided
@@ -923,10 +917,8 @@ export function ecij(configuration?: Configuration | null): Plugin {
     // Parse the code being transformed, as other plugins may have changed it since it was read
     // from disk, and share the parse with the transforms that interpolate the values of its file,
     // unless its ID has a query: the code of such a module can differ from that of its file, like
-    // when a plugin loads it, and its own values are unknown. Its class names are hashed from its
-    // ID, query included, so that the inline scripts of an HTML page, which share its file, do not
-    // share class names.
-    const parsedInfo = parseFile(filePath, code, parseLangOf(meta.moduleType), moduleId);
+    // when a plugin loads it, and its own values are unknown.
+    const parsedInfo = parseFile(filePath, code, parseLangOf(meta.moduleType));
 
     if (moduleId === filePath) {
       parsedFileInfoCache.set(filePath, parsedInfo);
@@ -1450,8 +1442,8 @@ export function ecij(configuration?: Configuration | null): Plugin {
           // including \ separators on Windows.
           importStatements += `import ${JSON.stringify(cssModuleId)};\n`;
 
-          // Add side-effect/CSS module imports at the top of the file, after any hashbang and
-          // directive prologue
+          // Add side-effect/CSS module imports at the top of the file, after any directive
+          // prologue
           magicString.appendLeft(importInsertionPosition, importStatements);
         }
 
