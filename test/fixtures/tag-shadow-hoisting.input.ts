@@ -30,7 +30,7 @@ export function laterFunction() {
   function styled(strings: TemplateStringsArray) {
     return strings.raw.join('');
   }
-  return shadowed;
+  return [shadowed, styled];
 }
 
 export function laterClass() {
@@ -66,7 +66,7 @@ export function nestedBlock() {
   `;
   {
     const styled = String.raw;
-    console.log(styled`nested`);
+    console.log(styled`nested`, styled);
   }
   return extracted;
 }
