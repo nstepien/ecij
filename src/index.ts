@@ -121,6 +121,8 @@ interface ParsedFileInfo {
   readonly exportStarSources: readonly string[];
   /** Module-level scope, where the imports and the exported bindings are declared. */
   readonly rootScope: Scope;
+  /** Where the stylesheet imports go: after the directive prologue. */
+  readonly importInsertionPosition: number;
 }
 
 /**
@@ -671,6 +673,13 @@ export function ecij(configuration?: Configuration | null): Plugin {
     const typeNames = new Set<string>();
     // Names of the namespaces, which exist at runtime, but which the module-level scope leaves out
     const namespaceNames = new Set<string>();
+    // Imports must follow the directive prologue (`'use client'`), or its directives would become
+    // plain expressions, so the stylesheet imports are injected where the first other statement
+    // starts
+    const importInsertionPosition =
+      program.body.find(
+        (statement) => !(statement.type === 'ExpressionStatement' && statement.directive != null),
+      )?.start ?? program.end;
 
     // Collect the imports and exports from the top-level statements. The parse result's module
     // record lists them too, but converting it to JS objects takes longer than this loop, and
@@ -842,6 +851,7 @@ export function ecij(configuration?: Configuration | null): Plugin {
       exportedLocalNames,
       exportStarSources,
       rootScope,
+      importInsertionPosition,
     };
   }
 
@@ -900,6 +910,7 @@ export function ecij(configuration?: Configuration | null): Plugin {
     meta: TransformExtraOptions,
   ): Promise<{
     magicString: RolldownMagicString | null;
+    importInsertionPosition: number;
     cssContent: string;
     stylesheetDependencies: Set<string>;
   }> {
@@ -912,7 +923,7 @@ export function ecij(configuration?: Configuration | null): Plugin {
     if (moduleId === filePath) {
       parsedFileInfoCache.set(filePath, parsedInfo);
     }
-    const { declarations } = parsedInfo;
+    const { declarations, importInsertionPosition } = parsedInfo;
 
     // Created with the first extraction, so files without any are returned untouched
     let magicString: RolldownMagicString | null = null;
@@ -1300,6 +1311,7 @@ export function ecij(configuration?: Configuration | null): Plugin {
 
     return {
       magicString,
+      importInsertionPosition,
       cssContent,
       stylesheetDependencies,
     };
@@ -1396,13 +1408,8 @@ export function ecij(configuration?: Configuration | null): Plugin {
         const cleanId = queryIndex === -1 ? id : id.slice(0, queryIndex);
 
         // Extract CSS from the code
-        const { magicString, cssContent, stylesheetDependencies } = await extractCssFromCode(
-          this,
-          code,
-          id,
-          cleanId,
-          meta,
-        );
+        const { magicString, importInsertionPosition, cssContent, stylesheetDependencies } =
+          await extractCssFromCode(this, code, id, cleanId, meta);
 
         if (magicString === null) {
           return null;
@@ -1424,8 +1431,8 @@ export function ecij(configuration?: Configuration | null): Plugin {
           let importStatements = '';
 
           // Import the stylesheets of the modules whose class names were interpolated into
-          // the CSS above, ahead of this module's own. These statements are prepended to the
-          // file, so leaving them out would emit this module's CSS before the CSS it
+          // the CSS above, ahead of this module's own. These statements are inserted above the
+          // module's code, so leaving them out would emit this module's CSS before the CSS it
           // references, inverting the cascade.
           for (const id of stylesheetDependencies) {
             importStatements += `import ${JSON.stringify(id)};\n`;
@@ -1435,8 +1442,9 @@ export function ecij(configuration?: Configuration | null): Plugin {
           // including \ separators on Windows.
           importStatements += `import ${JSON.stringify(cssModuleId)};\n`;
 
-          // Add side-effect/CSS module imports at the top of the file.
-          magicString.prepend(importStatements);
+          // Add side-effect/CSS module imports at the top of the file, after any directive
+          // prologue
+          magicString.appendLeft(importInsertionPosition, importStatements);
         }
 
         // Rolldown provides a magic string and generates the sourcemap natively. Vite only forwards

@@ -353,7 +353,7 @@ test('support plain Rolldown builds', async () => {
     //# sourceMappingURL=comprehensive.input.js.map"
   `);
 
-  // The prepended stylesheet imports keep the extracted CSS in the bundle
+  // The injected stylesheet imports keep the extracted CSS in the bundle
   expect(chunk.moduleIds.map(normalize)).toMatchInlineSnapshot(`
     [
       "test/fixtures/imported-style.ts.52184b2c.css",
@@ -3364,6 +3364,23 @@ test('bind the names of TypeScript enums in their scope', async () => {
       },
     ]
   `);
+});
+
+test('inject the stylesheet imports after the directive prologue', async () => {
+  const result = await buildWithPlugin('./test/fixtures/prologue.input.ts');
+
+  expect(result.js).toMatchInlineSnapshot(`
+    ""use client";
+    // test/fixtures/prologue.input.ts
+    var prologueClass = "css-25cd8d45";
+    export { prologueClass };"
+  `);
+  expect(result.css).toMatchInlineSnapshot(`
+    ".css-25cd8d45 {
+      color: red;
+    }/*$vite$:1*/"
+  `);
+  expect(result.logs).toMatchInlineSnapshot(`[]`);
 });
 
 // Inlining the class names leaves the module they were declared in without any used export, and
