@@ -3313,6 +3313,59 @@ test('keep the declarations of TypeScript namespaces out of the module scope', a
   expect(logs).toMatchInlineSnapshot(`[]`);
 });
 
+test('bind the names of TypeScript enums in their scope', async () => {
+  const { chunk, stylesheets, logs } = await bundleWithRolldown(
+    './test/fixtures/enum-scoping.input.ts',
+  );
+
+  expect(chunk.code).toMatchInlineSnapshot(`
+    "// index.js
+    function css() {
+    	throw new Error("css\`\` should have been transformed by the ecij plugin");
+    }
+    // test/fixtures/enum-scoping.input.ts
+    function enumClass() {
+    	return css\`
+        font-weight: \${"normal"};
+      \`;
+    }
+    const moduleClass = "css-416261f7";
+    export { enumClass, moduleClass };
+    "
+  `);
+  expect(stylesheets).toMatchInlineSnapshot(`
+    [
+      ".css-416261f7 {
+      font-weight: bold;
+    }",
+    ]
+  `);
+  expect(logs).toMatchInlineSnapshot(`
+    [
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "12: 
+    13:   return css\`
+    14:     font-weight: \${literals.fontWeight};
+                           ^
+    15:   \`;
+    16: }",
+        "hook": "transform",
+        "id": "test/fixtures/enum-scoping.input.ts",
+        "loc": {
+          "column": 19,
+          "file": "test/fixtures/enum-scoping.input.ts",
+          "line": 14,
+        },
+        "message": "skipped CSS extraction — could not resolve "literals.fontWeight" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 402,
+      },
+    ]
+  `);
+});
+
 test('inject the stylesheet imports after the directive prologue', async () => {
   const result = await buildWithPlugin('./test/fixtures/prologue.input.ts');
 

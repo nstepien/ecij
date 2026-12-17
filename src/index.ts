@@ -503,6 +503,12 @@ const SCOPE_VISITOR = new Visitor({
   },
   'StaticBlock:exit': popScope,
 
+  // TypeScript enums bind their name in the containing scope, like classes, to an object whose
+  // members are not resolved. Only plain Rolldown builds hand raw TypeScript over.
+  TSEnumDeclaration(node) {
+    currentScope.identifiers.set(node.id.name, undefined);
+  },
+
   // TypeScript namespaces are not supported, but they get a scope of their own, so that their
   // declarations cannot override the module's bindings, ecij's `css` included. `TSModuleBlock` is
   // also the body of `declare module` and `declare global` blocks. A namespace compiles to a
