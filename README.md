@@ -140,16 +140,21 @@ Interpolations are resolved at build time, following lexical scoping:
 ```ts
 import { css } from 'ecij';
 
-import { iconClassname } from './icons';
-import * as tokens from './tokens';
+import { iconClassname } from './icon';
+import * as theme from './theme';
+import { spacing } from './tokens';
 
 const brand = 'blue';
 const accent = brand;
+const outline = `2px solid ${accent}`;
 
 export const buttonClassname = css`
-  margin: ${-1}px ${8}px; /* string and number literals, including signed numbers */
+  margin: ${8}px ${'auto'}; /* string, number, and big integer literals */
   color: ${accent}; /* const bindings of such literals or of other bindings that resolve */
-  padding: ${tokens.spacing}px; /* named, default, and namespace imports of such values */
+  outline: ${outline}; /* template literals of such values */
+  padding: ${spacing}px; /* named and default imports of such values from other modules */
+  background: ${theme.surface}; /* the members of namespace imports and re-exports */
+  translate: ${-1}px ${-spacing}px; /* and any of these numbers, signed */
 
   /* generated class names, including imported ones */
   &:hover .${iconClassname} {
@@ -158,13 +163,15 @@ export const buttonClassname = css`
 `;
 ```
 
+Parentheses and TypeScript's type assertions, like `as`, `satisfies`, and `!`, keep the value they wrap, so `export const spacing = 8 as const` resolves too.
+
+Imports are followed through the modules that export them again, including barrel files with `export *`. Like in JS, a name that several modules of `export *` export from different declarations is ambiguous, so it is not resolved. Neither are the values of external modules, which are not part of the build, nor those of modules without a file of their own, like virtual modules and modules whose IDs have queries. `export *` skips these modules, so a name that one of them also exports is not ambiguous.
+
 `let` and `var` bindings, parameters, and destructured bindings are never resolved, but they still shadow outer bindings of the same name.
 
-Imports are followed through re-exports, like `export { iconClassname } from './icon'`, `export * from './icon'`, and `export * as icons from './icon'`, with the semantics of ES modules: an explicit export takes precedence over `export *`, a name that several `export *` provide through different bindings is ambiguous and left unresolved, and `export *` does not provide the default export. An import with a query, like `?raw` or `?url`, resolves to the default export of that module, which is the text or the URL of the file.
+Any other interpolation, like a call, a ternary, an object property, a boolean, an identifier that does not resolve, or a signed value that is not a number, causes the whole ` css`` ` block to be skipped with a warning (`COMPLEX_INTERPOLATION` or `UNRESOLVED_INTERPOLATION`). The runtime `css` call is left in place, so the mistake fails loudly instead of silently shipping broken styles. Its class name still resolves in the blocks that interpolate it, so only the block that failed is skipped.
 
-Any other interpolation, like a call, a ternary, a template literal, or an identifier that does not resolve, causes the whole ` css`` ` block to be skipped with a warning (`COMPLEX_INTERPOLATION` or `UNRESOLVED_INTERPOLATION`). The runtime `css` call is left in place, so the mistake fails loudly instead of silently shipping broken styles.
-
-The `css` tag must be a named import from `'ecij'`, which may be aliased, like `import { css as styled } from 'ecij'`, but not reached through a namespace import or a re-export. A local binding of the same name shadows it, so its templates are left alone.
+The `css` tag must be a named import from `'ecij'`, which may be aliased, like `import { css as styled } from 'ecij'`. A local binding of the same name shadows it, so its templates are left alone.
 
 ## Development
 

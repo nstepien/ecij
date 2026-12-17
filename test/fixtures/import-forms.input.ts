@@ -7,10 +7,13 @@ import defaultColor, {
   reexportedClass,
   destructured,
   reexported,
+  reexportedDefault,
+  width,
 } from './import-forms-helper';
 import * as helper from './import-forms-helper';
 import defaultClass from './import-forms-style';
 import { themeColor } from './import-forms-types';
+import * as types from './import-forms-types';
 
 // Imports and exports can be named by strings
 export const stringNameClass = css`
@@ -41,17 +44,63 @@ export const reexportedImportsClass = css`
   }
 `;
 
-// Members of namespace imports resolve
+// Re-exports resolve in the module they re-export from, default exports included
+export const reexportClass = css`
+  font-weight: ${reexported};
+
+  &.${reexportedDefault} {
+    color: inherit;
+  }
+`;
+
+// So do the names of `export *`
+export const starExportClass = css`
+  width: ${width}px;
+`;
+
+// Members of namespace imports resolve, the default export included
 export const namespaceImportClass = css`
   color: ${helper.default};
 `;
 
-// Destructured exports are not resolved → NOT extracted
+// Destructured exports do not → NOT extracted
 export const destructuredExportClass = css`
   color: ${destructured};
 `;
 
-// Exports from other modules resolve
-export const reexportClass = css`
-  font-weight: ${reexported};
+// Nor type-only exports and imports, which do not exist at runtime → NOT extracted
+export const typeOnlyExportClass = css`
+  color: ${
+    // @ts-expect-error -- a type-only export
+    types.typeOnlyColor
+  };
+`;
+
+export const typeOnlySpecifierClass = css`
+  color: ${
+    // @ts-expect-error -- a type-only export
+    types.typeOnlySpecifierColor
+  };
+`;
+
+export const typeOnlyReexportClass = css`
+  font-size: ${
+    // @ts-expect-error -- a type-only export
+    types.typeOnlyReexport
+  }px;
+`;
+
+export const typeOnlyNamespaceClass = css`
+  font-size: ${
+    // @ts-expect-error -- a type-only export
+    types.typeOnlyNamespace.fontSize
+  }px;
+`;
+
+export const typeImportClass = css`
+  font-size: ${types.typeImportSize}px;
+`;
+
+export const typeSpecifierImportClass = css`
+  font-weight: ${types.typeSpecifierWeight};
 `;

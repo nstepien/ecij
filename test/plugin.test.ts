@@ -1,20 +1,46 @@
-import { appendFile, cp, mkdtempDisposable, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { appendFile, cp, mkdtempDisposable, readFile, writeFile } from 'node:fs/promises';
+import { join, relative } from 'node:path';
+import { cwd } from 'node:process';
+import { stripVTControlCharacters } from 'node:util';
 
 import { originalPositionFor, TraceMap, type EncodedSourceMap } from '@jridgewell/trace-mapping';
 import { ecij, type Configuration } from 'ecij/plugin';
-import { rolldown, type OutputAsset, type RolldownLog } from 'rolldown';
+import {
+  rolldown,
+  type InputOptions,
+  type OutputAsset,
+  type OutputOptions,
+  type RolldownLog,
+} from 'rolldown';
 import {
   build,
   createServer,
+  normalizePath,
   type BuildEnvironmentOptions,
   type DevEnvironment,
-  type PluginOption,
 } from 'vite';
 import { expect, test } from 'vitest';
 import { createVitest } from 'vitest/node';
 
-const normalize = (path: string) => path.replaceAll('\\', '/').replace(/^.*\/test\//, 'test/');
+const normalize = (path: string) => normalizePath(relative(cwd(), path));
+
+// Normalize the absolute paths and the colors of a log so snapshots are stable across machines
+function normalizeLog(log: RolldownLog) {
+  log.message = stripVTControlCharacters(log.message);
+  if (log.id !== undefined) {
+    log.id = normalize(log.id);
+  }
+  if (log.loc?.file !== undefined) {
+    log.loc.file = normalize(log.loc.file);
+  }
+  if (log.exporter !== undefined) {
+    log.exporter = normalize(log.exporter);
+  }
+  if (log.ids !== undefined) {
+    log.ids = log.ids.map(normalize);
+  }
+  return log;
+}
 
 // Helper to run a Vite build with the ecij plugin
 async function buildWithPlugin(
@@ -37,14 +63,7 @@ async function buildWithPlugin(
         ...opts?.rolldownOptions,
         onLog(level, log, handler) {
           if (log.plugin === 'ecij') {
-            // Normalize absolute paths so snapshots are stable across machines
-            if (log.id !== undefined) {
-              log.id = normalize(log.id);
-            }
-            if (log.loc?.file !== undefined) {
-              log.loc.file = normalize(log.loc.file);
-            }
-            logs.push(log);
+            logs.push(normalizeLog(log));
           } else {
             handler(level, log);
           }
@@ -78,13 +97,49 @@ async function buildWithPlugin(
   };
 }
 
+// Helper to run a plain Rolldown build with the ecij plugin. Rolldown no longer bundles CSS, so a
+// stand-in CSS plugin collects the stylesheets and keeps them in the bundle as empty modules.
+async function bundleWithRolldown(
+  input: string,
+  options?: InputOptions,
+  outputOptions?: OutputOptions,
+) {
+  const logs: RolldownLog[] = [];
+  const stylesheets: string[] = [];
+
+  const bundle = await rolldown({
+    ...options,
+    input,
+    plugins: [
+      options?.plugins,
+      ecij(),
+      {
+        name: 'stylesheets-as-side-effects',
+        transform: {
+          filter: { id: /\.css$/ },
+          handler(code) {
+            stylesheets.push(code);
+            return { code: '', moduleType: 'js', moduleSideEffects: 'no-treeshake' };
+          },
+        },
+      },
+    ],
+    onLog(_level, log) {
+      logs.push(normalizeLog(log));
+    },
+  });
+  const { output } = await bundle.generate(outputOptions);
+
+  return { chunk: output[0], stylesheets, logs };
+}
+
 // Helper to create a Vite dev server with the ecij plugin, which closes when disposed
-async function createDevServer(root: string, plugins: PluginOption[] = []) {
+async function createDevServer(root: string) {
   const server = await createServer({
     root,
     configFile: false,
     logLevel: 'silent',
-    plugins: [ecij(), ...plugins],
+    plugins: [ecij()],
     server: { middlewareMode: true, ws: false },
     appType: 'custom',
   });
@@ -148,13 +203,13 @@ test('comprehensive CSS-in-JS patterns', async () => {
   // - Inline CSS (not assigned to a variable)
   expect(result.js).toMatchInlineSnapshot(`
     "// test/fixtures/comprehensive.input.ts
-    var buttonClass = (() => "css-39ccb25d")();
-    var primaryClass = (() => "css-7a998145")();
-    var secondaryClass = (() => "css-6c03a746")();
-    var importedClass = (() => "css-4f842925")();
-    var nestedClass = (() => "css-234be203")();
+    var buttonClass = "css-39ccb25d";
+    var primaryClass = "css-7a998145";
+    var secondaryClass = "css-6c03a746";
+    var importedClass = "css-4f842925";
+    var nestedClass = "css-234be203";
     function getButtonClass() {
-    	return (() => "css-6c89bbd7")();
+    	return "css-6c89bbd7";
     }
     export { buttonClass, getButtonClass, importedClass, nestedClass, primaryClass, secondaryClass };"
   `);
@@ -249,55 +304,60 @@ test('emit sourcemaps for transformed modules without sourcemap warnings', async
   });
 });
 
-// Vite does not forward `meta.magicString` to transform hooks,
-// so this is the only test covering the native magic string path
-test('support plain Rolldown builds', async () => {
-  const logs: RolldownLog[] = [];
+// Vite only forwards `meta.magicString` to transform hooks in builds,
+// so the dev server covers the sourcemap that the plugin generates itself
+test('emit sourcemaps for transformed modules in the Vite dev server', async () => {
+  await using server = await createDevServer('./test/fixtures');
+  const { code, map } =
+    (await server.environments.client.transformRequest('/comprehensive.input.ts'))!;
 
-  const bundle = await rolldown({
-    input: './test/fixtures/comprehensive.input.ts',
-    plugins: [
-      ecij(),
-      {
-        // Rolldown no longer bundles CSS, so stand in for a CSS plugin
-        name: 'stylesheets-as-side-effects',
-        transform: {
-          filter: { id: /\.css$/ },
-          handler() {
-            return { code: '', moduleType: 'js', moduleSideEffects: 'no-treeshake' };
-          },
-        },
-      },
-    ],
-    onLog(_level, log) {
-      logs.push(log);
-    },
+  const generatedLines = code.split('\n');
+  const generatedLine = generatedLines.findIndex((line) => line.includes('"css-39ccb25d"'));
+  expect(generatedLine).not.toBe(-1);
+
+  const originalPosition = originalPositionFor(new TraceMap(map as EncodedSourceMap), {
+    line: generatedLine + 1,
+    column: generatedLines[generatedLine]!.indexOf('"css-39ccb25d"'),
   });
-  const { output } = await bundle.generate({ sourcemap: true });
-  const [chunk] = output;
+
+  expect(originalPosition).toMatchInlineSnapshot(`
+    {
+      "column": 27,
+      "line": 7,
+      "name": null,
+      "source": "comprehensive.input.ts",
+    }
+  `);
+});
+
+test('support plain Rolldown builds', async () => {
+  const { chunk, logs } = await bundleWithRolldown(
+    './test/fixtures/comprehensive.input.ts',
+    undefined,
+    { sourcemap: true },
+  );
 
   expect(logs).toMatchInlineSnapshot(`[]`);
   expect(chunk.code).toMatchInlineSnapshot(`
     "// test/fixtures/comprehensive.input.ts
-    const buttonClass = (() => "css-39ccb25d")();
-    const primaryClass = (() => "css-7a998145")();
-    const secondaryClass = (() => "css-6c03a746")();
-    const importedClass = (() => "css-4f842925")();
-    const nestedClass = (() => "css-234be203")();
+    const buttonClass = "css-39ccb25d";
+    const primaryClass = "css-7a998145";
+    const secondaryClass = "css-6c03a746";
+    const importedClass = "css-4f842925";
+    const nestedClass = "css-234be203";
     function getButtonClass() {
-    	return (() => "css-6c89bbd7")();
+    	return "css-6c89bbd7";
     }
     export { buttonClass, getButtonClass, importedClass, nestedClass, primaryClass, secondaryClass };
 
     //# sourceMappingURL=comprehensive.input.js.map"
   `);
 
-  // The prepended stylesheet imports keep the extracted CSS in the bundle
+  // The injected stylesheet imports keep the extracted CSS in the bundle
   expect(chunk.moduleIds.map(normalize)).toMatchInlineSnapshot(`
     [
       "test/fixtures/imported-style.ts.52184b2c.css",
       "test/fixtures/comprehensive.input.ts.adf2ce56.css",
-      "test/fixtures/imported-style.ts",
       "test/fixtures/comprehensive.input.ts",
     ]
   `);
@@ -324,38 +384,16 @@ test('support plain Rolldown builds', async () => {
 });
 
 test('parse modules as the language Rolldown assigned them', async () => {
-  const logs: RolldownLog[] = [];
-  const stylesheets: string[] = [];
-
-  const bundle = await rolldown({
-    input: './test/fixtures/jsx.input.js',
+  const { chunk, stylesheets, logs } = await bundleWithRolldown('./test/fixtures/jsx.input.js', {
     // The fixture is a .js file with JSX, which only parses as the module type it is assigned
     moduleTypes: { '.js': 'jsx' },
     transform: { jsx: 'react' },
-    plugins: [
-      ecij(),
-      {
-        // Rolldown no longer bundles CSS, so stand in for a CSS plugin
-        name: 'stylesheets-as-side-effects',
-        transform: {
-          filter: { id: /\.css$/ },
-          handler(code) {
-            stylesheets.push(code);
-            return { code: '', moduleType: 'js', moduleSideEffects: 'no-treeshake' };
-          },
-        },
-      },
-    ],
-    onLog(_level, log) {
-      logs.push(log);
-    },
   });
-  const { output } = await bundle.generate();
 
   expect(logs).toMatchInlineSnapshot(`[]`);
-  expect(output[0].code).toMatchInlineSnapshot(`
+  expect(chunk.code).toMatchInlineSnapshot(`
     "// test/fixtures/jsx.input.js
-    const buttonClass = (() => "css-0327dad9")();
+    const buttonClass = "css-0327dad9";
     function Button() {
     	return /* @__PURE__ */ React.createElement("button", { className: buttonClass });
     }
@@ -471,9 +509,9 @@ test('generate hash based on file path relative to root and file name to avoid n
 
   expect(result.js).toMatchInlineSnapshot(`
     "// test/fixtures/identical-first.ts
-    var myClass = (() => "css-3f848070")();
+    var myClass = "css-3f848070";
     // test/fixtures/identical-second.ts
-    var myClass$1 = (() => "css-5a57e4d1")();
+    var myClass$1 = "css-5a57e4d1";
     export { myClass as firstClass, myClass$1 as secondClass };"
   `);
   expect(result.css).toMatchInlineSnapshot(`
@@ -518,6 +556,24 @@ test('ignore non-ecij css tag functions', async () => {
   expect(result.logs).toMatchInlineSnapshot(`[]`);
 });
 
+// Vite only compiles TypeScript and JSX before the plugin, so a .js module keeps its spacing
+test('extract CSS from modules that import css without spaces, like minified ones', async () => {
+  const fixturePath = './test/fixtures/minified-import.input.js';
+  const result = await buildWithPlugin(fixturePath);
+
+  expect(result.js).toMatchInlineSnapshot(`
+    "// test/fixtures/minified-import.input.js
+    var minifiedClass = "css-20cd072c";
+    export { minifiedClass };"
+  `);
+  expect(result.css).toMatchInlineSnapshot(`
+    ".css-20cd072c {
+      color: red;
+    }/*$vite$:1*/"
+  `);
+  expect(result.logs).toMatchInlineSnapshot(`[]`);
+});
+
 test('skip css blocks with complex interpolations', async () => {
   const fixturePath = './test/fixtures/complex-interpolation.input.ts';
   const result = await buildWithPlugin(fixturePath);
@@ -532,14 +588,27 @@ test('skip css blocks with complex interpolations', async () => {
       color: \${Math.random() > .5 ? "red" : "blue"};
       padding: 10px;
     \`;
+    var signedDynamicClass = css\`
+      margin: \${-Math.random()}px;
+    \`;
     var unresolvedIdentifierClass = css\`
       color: \${unknownVariable};
     \`;
-    export { dynamicClass, unresolvedIdentifierClass };"
+    var signedUnresolvedIdentifierClass = css\`
+      margin: \${-unknownVariable}px;
+    \`;
+    var composedClass = "css-b3fbc265";
+    export { composedClass, dynamicClass, signedDynamicClass, signedUnresolvedIdentifierClass, unresolvedIdentifierClass };"
   `);
 
-  // CSS blocks with complex expressions are skipped
-  expect(result.css).toBeUndefined();
+  // CSS blocks with complex expressions are skipped, but not those that use their class names
+  expect(result.css).toMatchInlineSnapshot(`
+    ".css-b3fbc265 {
+      .css-29279c2e & {
+        padding: 0;
+      }
+    }/*$vite$:1*/"
+  `);
   expect(result.logs).toMatchInlineSnapshot(`
     [
       {
@@ -565,21 +634,62 @@ test('skip css blocks with complex interpolations', async () => {
       {
         "code": "PLUGIN_WARNING",
         "frame": "5: \`;
-    6: export const unresolvedIdentifierClass = css\`
-    7:   color: \${unknownVariable};
-                  ^
-    8: \`;",
+    6: export const signedDynamicClass = css\`
+    7:   margin: \${-Math.random()}px;
+                   ^
+    8: \`;
+    9: export const unresolvedIdentifierClass = css\`",
+        "hook": "transform",
+        "id": "test/fixtures/complex-interpolation.input.ts",
+        "loc": {
+          "column": 12,
+          "file": "test/fixtures/complex-interpolation.input.ts",
+          "line": 7,
+        },
+        "message": "skipped CSS extraction — interpolation is not a static string, number, or identifier",
+        "plugin": "ecij",
+        "pluginCode": "COMPLEX_INTERPOLATION",
+        "pos": 181,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": " 8: \`;
+     9: export const unresolvedIdentifierClass = css\`
+    10:   color: \${unknownVariable};
+                   ^
+    11: \`;
+    12: export const signedUnresolvedIdentifierClass = css\`",
         "hook": "transform",
         "id": "test/fixtures/complex-interpolation.input.ts",
         "loc": {
           "column": 11,
           "file": "test/fixtures/complex-interpolation.input.ts",
-          "line": 7,
+          "line": 10,
         },
         "message": "skipped CSS extraction — could not resolve "unknownVariable" to a static string or number",
         "plugin": "ecij",
         "pluginCode": "UNRESOLVED_INTERPOLATION",
-        "pos": 187,
+        "pos": 260,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "11: \`;
+    12: export const signedUnresolvedIdentifierClass = css\`
+    13:   margin: \${-unknownVariable}px;
+                    ^
+    14: \`;
+    15: export const composedClass = css\`",
+        "hook": "transform",
+        "id": "test/fixtures/complex-interpolation.input.ts",
+        "loc": {
+          "column": 12,
+          "file": "test/fixtures/complex-interpolation.input.ts",
+          "line": 13,
+        },
+        "message": "skipped CSS extraction — could not resolve "-unknownVariable" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 345,
       },
     ]
   `);
@@ -595,19 +705,32 @@ test('inline string and number literal interpolations', async () => {
     	throw new Error("css\`\` should have been transformed by the ecij plugin");
     }
     // test/fixtures/literal-interpolation.input.ts
-    var stringLiteralClass = (() => "css-1c8f4a51")();
-    var numberLiteralClass = (() => "css-25b58437")();
-    var mixedClass = (() => "css-0a775b56")();
-    var negativeNumberClass = (() => "css-f5d083cc")();
-    var unaryPlusClass = (() => "css-3924bbbe")();
-    var signedConstClass = (() => "css-2cff9334")();
-    var negatedConstClass = css\`
-      margin: \${-4}px;
+    var stringLiteralClass = "css-1c8f4a51";
+    var numberLiteralClass = "css-25b58437";
+    var baseColor = "red";
+    var mixedClass = "css-0a775b56";
+    var negativeNumberClass = "css-f5d083cc";
+    var unaryPlusClass = "css-3924bbbe";
+    var signedConstClass = "css-2cff9334";
+    var signedValueClass = "css-58f3dce7";
+    var signedStringClass = css\`
+      margin: \${-baseColor}px;
+    \`;
+    var bitwiseNotClass = css\`
+      margin: \${-5}px;
+    \`;
+    var bigIntClass = "css-ff3598eb";
+    var plusBigIntClass = css\`
+      order: \${+1n};
+    \`;
+    var templateLiteralClass = "css-fb9bf175";
+    var unresolvedTemplateLiteralClass = css\`
+      margin: \${\`truepx\`};
     \`;
     var booleanLiteralClass = css\`
       color: \${true};
     \`;
-    export { booleanLiteralClass, mixedClass, negatedConstClass, negativeNumberClass, numberLiteralClass, signedConstClass, stringLiteralClass, unaryPlusClass };"
+    export { bigIntClass, bitwiseNotClass, booleanLiteralClass, mixedClass, negativeNumberClass, numberLiteralClass, plusBigIntClass, signedConstClass, signedStringClass, signedValueClass, stringLiteralClass, templateLiteralClass, unaryPlusClass, unresolvedTemplateLiteralClass };"
   `);
   expect(result.css).toMatchInlineSnapshot(`
     ".css-1c8f4a51 {
@@ -636,48 +759,183 @@ test('inline string and number literal interpolations', async () => {
 
     .css-2cff9334 {
       margin: -5px;
+    }
+
+    .css-58f3dce7 {
+      margin: -4px 5px;
+      top: -16px;
+      opacity: 0.5;
+    }
+
+    .css-ff3598eb {
+      z-index: 10;
+      order: -1;
+    }
+
+    .css-fb9bf175 {
+      color: blue;
+      border: 4px solid red;
+      font: bold 16px serif;
+      inset: 8px 8px;
     }/*$vite$:1*/"
   `);
   expect(result.logs).toMatchInlineSnapshot(`
     [
       {
         "code": "PLUGIN_WARNING",
-        "frame": "26: const gap = 4;
-    27: export const negatedConstClass = css\`
-    28:   margin: \${-gap}px;
+        "frame": "32: \`;
+    33: export const signedStringClass = css\`
+    34:   margin: \${-baseColor}px;
                     ^
-    29: \`;
-    30: export const booleanLiteralClass = css\`",
+    35: \`;
+    36: export const bitwiseNotClass = css\`",
         "hook": "transform",
         "id": "test/fixtures/literal-interpolation.input.ts",
         "loc": {
           "column": 12,
           "file": "test/fixtures/literal-interpolation.input.ts",
-          "line": 28,
+          "line": 34,
+        },
+        "message": "skipped CSS extraction — could not resolve "-baseColor" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 804,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "35: \`;
+    36: export const bitwiseNotClass = css\`
+    37:   margin: \${~gap}px;
+                    ^
+    38: \`;
+    39: export const bigIntClass = css\`",
+        "hook": "transform",
+        "id": "test/fixtures/literal-interpolation.input.ts",
+        "loc": {
+          "column": 12,
+          "file": "test/fixtures/literal-interpolation.input.ts",
+          "line": 37,
         },
         "message": "skipped CSS extraction — interpolation is not a static string, number, or identifier",
         "plugin": "ecij",
         "pluginCode": "COMPLEX_INTERPOLATION",
-        "pos": 609,
+        "pos": 870,
       },
       {
         "code": "PLUGIN_WARNING",
-        "frame": "29: \`;
-    30: export const booleanLiteralClass = css\`
-    31:   color: \${true};
+        "frame": "43: const plusBigInt = +1n;
+    44: export const plusBigIntClass = css\`
+    45:   order: \${plusBigInt};
                    ^
-    32: \`;",
+    46: \`;
+    47: const border = \`\${gap}px solid \${baseColor}\`;",
         "hook": "transform",
         "id": "test/fixtures/literal-interpolation.input.ts",
         "loc": {
           "column": 11,
           "file": "test/fixtures/literal-interpolation.input.ts",
-          "line": 31,
+          "line": 45,
+        },
+        "message": "skipped CSS extraction — could not resolve "plusBigInt" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 1024,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "53: \`;
+    54: export const unresolvedTemplateLiteralClass = css\`
+    55:   margin: \${\`\${true}px\`};
+                    ^
+    56: \`;
+    57: export const booleanLiteralClass = css\`",
+        "hook": "transform",
+        "id": "test/fixtures/literal-interpolation.input.ts",
+        "loc": {
+          "column": 12,
+          "file": "test/fixtures/literal-interpolation.input.ts",
+          "line": 55,
         },
         "message": "skipped CSS extraction — interpolation is not a static string, number, or identifier",
         "plugin": "ecij",
         "pluginCode": "COMPLEX_INTERPOLATION",
-        "pos": 672,
+        "pos": 1319,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "56: \`;
+    57: export const booleanLiteralClass = css\`
+    58:   color: \${true};
+                   ^
+    59: \`;",
+        "hook": "transform",
+        "id": "test/fixtures/literal-interpolation.input.ts",
+        "loc": {
+          "column": 11,
+          "file": "test/fixtures/literal-interpolation.input.ts",
+          "line": 58,
+        },
+        "message": "skipped CSS extraction — interpolation is not a static string, number, or identifier",
+        "plugin": "ecij",
+        "pluginCode": "COMPLEX_INTERPOLATION",
+        "pos": 1387,
+      },
+    ]
+  `);
+});
+
+test('resolve values wrapped in parentheses or type assertions', async () => {
+  // Vite strips types before the plugin transforms a module, but Rolldown does not, and neither
+  // strips the modules that the plugin reads from disk, like `wrapped-values.ts`
+  const { chunk, stylesheets, logs } = await bundleWithRolldown(
+    './test/fixtures/wrapped-interpolation.input.ts',
+  );
+
+  expect(chunk.code).toMatchInlineSnapshot(`
+    "// index.js
+    function css() {
+    	throw new Error("css\`\` should have been transformed by the ecij plugin");
+    }
+    // test/fixtures/wrapped-interpolation.input.ts
+    const wrappedClass = "css-03798772";
+    const wrappedUnresolvedClass = css\`
+      color: \${unknownValue};
+    \`;
+    export { wrappedClass, wrappedUnresolvedClass };
+    "
+  `);
+  expect(stylesheets).toMatchInlineSnapshot(`
+    [
+      ".css-03798772 {
+      margin: 4px 4px 4px;
+      padding: -4px;
+      color: teal;
+      width: 10px;
+      border: 4px solid teal;
+      font-size: 16px;
+    }",
+    ]
+  `);
+  expect(logs).toMatchInlineSnapshot(`
+    [
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "19: // The warning names the wrapped reference → NOT extracted
+    20: export const wrappedUnresolvedClass = css\`
+    21:   color: \${(unknownValue as string)!};
+                   ^
+    22: \`;",
+        "hook": "transform",
+        "id": "test/fixtures/wrapped-interpolation.input.ts",
+        "loc": {
+          "column": 11,
+          "file": "test/fixtures/wrapped-interpolation.input.ts",
+          "line": 21,
+        },
+        "message": "skipped CSS extraction — could not resolve "unknownValue" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 674,
       },
     ]
   `);
@@ -693,12 +951,12 @@ test('resolve const bindings of other const bindings', async () => {
     	throw new Error("css\`\` should have been transformed by the ecij plugin");
     }
     // test/fixtures/const-alias.input.ts
-    var aliasedValueClass = (() => "css-5c4bfb3e")();
-    var aliasedClassNameClass = (() => "css-c73dd446")();
+    var aliasedValueClass = "css-5c4bfb3e";
+    var aliasedClassNameClass = "css-c73dd446";
     function scopedAliases() {
-    	return (() => "css-7d10eee0")();
+    	return "css-7d10eee0";
     }
-    var importedAliasesClass = (() => "css-3c49bc26")();
+    var importedAliasesClass = "css-3c49bc26";
     function unresolvedAlias() {
     	return css\`
         color: \${"blue"};
@@ -800,17 +1058,39 @@ test('resolve the supported import and export forms, and skip the others', async
     }
     // test/fixtures/import-forms-helper.ts
     var { destructured } = { destructured: "navy" };
+    // test/fixtures/import-forms-types.ts
+    var typeImportSize = fontSize;
+    var typeSpecifierWeight = fontWeight;
     // test/fixtures/import-forms.input.ts
-    var stringNameClass = (() => "css-3dcf2108")();
-    var defaultImportsClass = (() => "css-fa575357")();
-    var typedModuleClass = (() => "css-d28f7ebe")();
-    var reexportedImportsClass = (() => "css-4abd566b")();
-    var namespaceImportClass = (() => "css-e19eb6a1")();
+    var stringNameClass = "css-3dcf2108";
+    var defaultImportsClass = "css-fa575357";
+    var typedModuleClass = "css-d28f7ebe";
+    var reexportedImportsClass = "css-4abd566b";
+    var reexportClass = "css-401399c9";
+    var starExportClass = "css-a3db44d0";
+    var namespaceImportClass = "css-d6028b66";
     var destructuredExportClass = css\`
       color: \${destructured};
     \`;
-    var reexportClass = (() => "css-dd7569c3")();
-    export { defaultImportsClass, destructuredExportClass, namespaceImportClass, reexportClass, reexportedImportsClass, stringNameClass, typedModuleClass };"
+    var typeOnlyExportClass = css\`
+      color: \${void 0};
+    \`;
+    var typeOnlySpecifierClass = css\`
+      color: \${void 0};
+    \`;
+    var typeOnlyReexportClass = css\`
+      font-size: \${void 0}px;
+    \`;
+    var typeOnlyNamespaceClass = css\`
+      font-size: \${(void 0).fontSize}px;
+    \`;
+    var typeImportClass = css\`
+      font-size: \${typeImportSize}px;
+    \`;
+    var typeSpecifierImportClass = css\`
+      font-weight: \${typeSpecifierWeight};
+    \`;
+    export { defaultImportsClass, destructuredExportClass, namespaceImportClass, reexportClass, reexportedImportsClass, starExportClass, stringNameClass, typeImportClass, typeOnlyExportClass, typeOnlyNamespaceClass, typeOnlyReexportClass, typeOnlySpecifierClass, typeSpecifierImportClass, typedModuleClass };"
   `);
   expect(result.css).toMatchInlineSnapshot(`
     ".css-161357d4 {
@@ -843,35 +1123,862 @@ test('resolve the supported import and export forms, and skip the others', async
       }
     }
 
-    .css-e19eb6a1 {
-      color: teal;
+    .css-401399c9 {
+      font-weight: bold;
+
+      &.css-161357d4 {
+        color: inherit;
+      }
     }
 
-    .css-dd7569c3 {
-      font-weight: bold;
+    .css-a3db44d0 {
+      width: 40.123px;
+    }
+
+    .css-d6028b66 {
+      color: teal;
     }/*$vite$:1*/"
   `);
   expect(result.logs).toMatchInlineSnapshot(`
     [
       {
         "code": "PLUGIN_WARNING",
-        "frame": "29: \`;
-    30: export const destructuredExportClass = css\`
-    31:   color: \${destructured};
+        "frame": "40: \`;
+    41: export const destructuredExportClass = css\`
+    42:   color: \${destructured};
                    ^
-    32: \`;
-    33: export const reexportClass = css\`",
+    43: \`;
+    44: export const typeOnlyExportClass = css\`",
         "hook": "transform",
         "id": "test/fixtures/import-forms.input.ts",
         "loc": {
           "column": 11,
           "file": "test/fixtures/import-forms.input.ts",
-          "line": 31,
+          "line": 42,
         },
         "message": "skipped CSS extraction — could not resolve "destructured" to a static string or number",
         "plugin": "ecij",
         "pluginCode": "UNRESOLVED_INTERPOLATION",
-        "pos": 884,
+        "pos": 1136,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "43: \`;
+    44: export const typeOnlyExportClass = css\`
+    45:   color: \${types.typeOnlyColor};
+                   ^
+    46: \`;
+    47: export const typeOnlySpecifierClass = css\`",
+        "hook": "transform",
+        "id": "test/fixtures/import-forms.input.ts",
+        "loc": {
+          "column": 11,
+          "file": "test/fixtures/import-forms.input.ts",
+          "line": 45,
+        },
+        "message": "skipped CSS extraction — could not resolve "types.typeOnlyColor" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 1205,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "46: \`;
+    47: export const typeOnlySpecifierClass = css\`
+    48:   color: \${types.typeOnlySpecifierColor};
+                   ^
+    49: \`;
+    50: export const typeOnlyReexportClass = css\`",
+        "hook": "transform",
+        "id": "test/fixtures/import-forms.input.ts",
+        "loc": {
+          "column": 11,
+          "file": "test/fixtures/import-forms.input.ts",
+          "line": 48,
+        },
+        "message": "skipped CSS extraction — could not resolve "types.typeOnlySpecifierColor" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 1284,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "49: \`;
+    50: export const typeOnlyReexportClass = css\`
+    51:   font-size: \${types.typeOnlyReexport}px;
+                       ^
+    52: \`;
+    53: export const typeOnlyNamespaceClass = css\`",
+        "hook": "transform",
+        "id": "test/fixtures/import-forms.input.ts",
+        "loc": {
+          "column": 15,
+          "file": "test/fixtures/import-forms.input.ts",
+          "line": 51,
+        },
+        "message": "skipped CSS extraction — could not resolve "types.typeOnlyReexport" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 1375,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "52: \`;
+    53: export const typeOnlyNamespaceClass = css\`
+    54:   font-size: \${types.typeOnlyNamespace.fontSize}px;
+                       ^
+    55: \`;
+    56: export const typeImportClass = css\`",
+        "hook": "transform",
+        "id": "test/fixtures/import-forms.input.ts",
+        "loc": {
+          "column": 15,
+          "file": "test/fixtures/import-forms.input.ts",
+          "line": 54,
+        },
+        "message": "skipped CSS extraction — could not resolve "types.typeOnlyNamespace.fontSize" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 1463,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "55: \`;
+    56: export const typeImportClass = css\`
+    57:   font-size: \${types.typeImportSize}px;
+                       ^
+    58: \`;
+    59: export const typeSpecifierImportClass = css\`",
+        "hook": "transform",
+        "id": "test/fixtures/import-forms.input.ts",
+        "loc": {
+          "column": 15,
+          "file": "test/fixtures/import-forms.input.ts",
+          "line": 57,
+        },
+        "message": "skipped CSS extraction — could not resolve "types.typeImportSize" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 1554,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "58: \`;
+    59: export const typeSpecifierImportClass = css\`
+    60:   font-weight: \${types.typeSpecifierWeight};
+                         ^
+    61: \`;",
+        "hook": "transform",
+        "id": "test/fixtures/import-forms.input.ts",
+        "loc": {
+          "column": 17,
+          "file": "test/fixtures/import-forms.input.ts",
+          "line": 60,
+        },
+        "message": "skipped CSS extraction — could not resolve "types.typeSpecifierWeight" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 1644,
+      },
+    ]
+  `);
+});
+
+test('leave the values of external and virtual modules unresolved', async () => {
+  const { chunk, stylesheets, logs } = await bundleWithRolldown(
+    './test/fixtures/unknown-modules.input.ts',
+    {
+      external: ['external-tokens'],
+      plugins: [
+        {
+          name: 'virtual-icons',
+          resolveId: {
+            filter: { id: /^virtual:icons$/ },
+            handler: (id) => `\0${id}`,
+          },
+          load: {
+            filter: { id: /^\0virtual:icons$/ },
+            handler: () => "export const icon = 'star';",
+          },
+        },
+      ],
+    },
+  );
+
+  expect(chunk.code).toMatchInlineSnapshot(`
+    "import { fromExternal } from "external-tokens";
+    // index.js
+    function css() {
+    	throw new Error("css\`\` should have been transformed by the ecij plugin");
+    }
+    // \\0virtual:icons
+    const icon = "star";
+    // test/fixtures/unknown-modules.input.ts
+    const externalClass = css\`
+      color: \${fromExternal};
+    \`;
+    const virtualClass = css\`
+      content: \${icon};
+    \`;
+    export { externalClass, virtualClass };
+    "
+  `);
+  expect(stylesheets).toMatchInlineSnapshot(`[]`);
+  expect(logs).toMatchInlineSnapshot(`
+    [
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": " 7: // The values of external modules, which are not part of the build, are unknown → NOT extracted
+     8: export const externalClass = css\`
+     9:   color: \${fromExternal};
+                   ^
+    10: \`;",
+        "hook": "transform",
+        "id": "test/fixtures/unknown-modules.input.ts",
+        "loc": {
+          "column": 11,
+          "file": "test/fixtures/unknown-modules.input.ts",
+          "line": 9,
+        },
+        "message": "skipped CSS extraction — could not resolve "fromExternal" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 381,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "12: // So are those of modules without a file, like virtual modules → NOT extracted
+    13: export const virtualClass = css\`
+    14:   content: \${icon};
+                     ^
+    15: \`;",
+        "hook": "transform",
+        "id": "test/fixtures/unknown-modules.input.ts",
+        "loc": {
+          "column": 13,
+          "file": "test/fixtures/unknown-modules.input.ts",
+          "line": 14,
+        },
+        "message": "skipped CSS extraction — could not resolve "icon" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 526,
+      },
+    ]
+  `);
+});
+
+test('resolve the members of namespace imports', async () => {
+  const fixturePath = './test/fixtures/namespace-imports.input.ts';
+  const result = await buildWithPlugin(fixturePath);
+
+  expect(result.js).toMatchInlineSnapshot(`
+    "// \\0rolldown/runtime.js
+    var __defProp = Object.defineProperty;
+    var __exportAll = (all, flags) => {
+    	let target = Object.setPrototypeOf({}, null);
+    	for (var name in all) __defProp(target, name, {
+    		get: all[name],
+    		enumerable: true
+    	});
+    	if (!(flags & 1)) __defProp(target, Symbol.toStringTag, { value: "Module" });
+    	return flags & 2 ? target : Object.preventExtensions(target);
+    };
+    // index.js
+    function css() {
+    	throw new Error("css\`\` should have been transformed by the ecij plugin");
+    }
+    // test/fixtures/imported-style.ts
+    var imported_style_exports = /* @__PURE__ */ __exportAll({
+    	bgColor: () => backgroundColor,
+    	redClass: () => redClass,
+    	width: () => width
+    });
+    var width = 40.123;
+    var backgroundColor = "white";
+    var redClass = "css-348273b1";
+    // test/fixtures/namespace-imports.input.ts
+    var memberClass = "css-cb417e87";
+    var exportedNamespaceClass = "css-e0868db1";
+    var reexportedNamespaceClass = "css-b6b045b1";
+    var reexportedMemberClass = "css-a3f76bd8";
+    var aliasedNamespaceClass = "css-f2dc9625";
+    var namespaceValueClass = css\`
+      color: \${imported_style_exports};
+    \`;
+    var valueMemberClass = css\`
+      width: \${backgroundColor.length}px;
+    \`;
+    var objectMemberClass = css\`
+      color: \${{ color: "teal" }.color};
+    \`;
+    var computedMemberClass = css\`
+      color: \${backgroundColor};
+    \`;
+    function shadowedNamespace(style) {
+    	return css\`
+        width: \${style.width}px;
+      \`;
+    }
+    export { aliasedNamespaceClass, computedMemberClass, exportedNamespaceClass, memberClass, namespaceValueClass, objectMemberClass, reexportedMemberClass, reexportedNamespaceClass, shadowedNamespace, valueMemberClass };"
+  `);
+  expect(result.css).toMatchInlineSnapshot(`
+    ".css-348273b1 {
+      /* red class */
+      color: red;
+    }.css-cb417e87 {
+      width: 40.123px;
+      background: white;
+
+      &.css-348273b1 {
+        color: inherit;
+      }
+    }
+
+    .css-e0868db1 {
+      font-size: 16px;
+      font-weight: bold;
+    }
+
+    .css-b6b045b1 {
+      min-width: 40.123px;
+
+      &.css-348273b1 {
+        height: auto;
+      }
+    }
+
+    .css-a3f76bd8 {
+      font-weight: bold;
+    }
+
+    .css-f2dc9625 {
+      max-width: 40.123px;
+
+      &.css-348273b1 {
+        width: auto;
+      }
+    }/*$vite$:1*/"
+  `);
+  expect(result.logs).toMatchInlineSnapshot(`
+    [
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "36: \`;
+    37: export const namespaceValueClass = css\`
+    38:   color: \${style};
+                   ^
+    39: \`;
+    40: export const valueMemberClass = css\`",
+        "hook": "transform",
+        "id": "test/fixtures/namespace-imports.input.ts",
+        "loc": {
+          "column": 11,
+          "file": "test/fixtures/namespace-imports.input.ts",
+          "line": 38,
+        },
+        "message": "skipped CSS extraction — could not resolve "style" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 995,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "39: \`;
+    40: export const valueMemberClass = css\`
+    41:   width: \${style.bgColor.length}px;
+                   ^
+    42: \`;
+    43: const theme = { color: "teal" };",
+        "hook": "transform",
+        "id": "test/fixtures/namespace-imports.input.ts",
+        "loc": {
+          "column": 11,
+          "file": "test/fixtures/namespace-imports.input.ts",
+          "line": 41,
+        },
+        "message": "skipped CSS extraction — could not resolve "style.bgColor.length" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 1054,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "43: const theme = { color: "teal" };
+    44: export const objectMemberClass = css\`
+    45:   color: \${theme.color};
+                   ^
+    46: \`;
+    47: export const computedMemberClass = css\`",
+        "hook": "transform",
+        "id": "test/fixtures/namespace-imports.input.ts",
+        "loc": {
+          "column": 11,
+          "file": "test/fixtures/namespace-imports.input.ts",
+          "line": 45,
+        },
+        "message": "skipped CSS extraction — could not resolve "theme.color" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 1164,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "46: \`;
+    47: export const computedMemberClass = css\`
+    48:   color: \${style["bgColor"]};
+                   ^
+    49: \`;
+    50: export function shadowedNamespace(style) {",
+        "hook": "transform",
+        "id": "test/fixtures/namespace-imports.input.ts",
+        "loc": {
+          "column": 11,
+          "file": "test/fixtures/namespace-imports.input.ts",
+          "line": 48,
+        },
+        "message": "skipped CSS extraction — interpolation is not a static string, number, or identifier",
+        "plugin": "ecij",
+        "pluginCode": "COMPLEX_INTERPOLATION",
+        "pos": 1232,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "50: export function shadowedNamespace(style) {
+    51:   return css\`
+    52:     width: \${style.width}px;
+                     ^
+    53:   \`;
+    54: }",
+        "hook": "transform",
+        "id": "test/fixtures/namespace-imports.input.ts",
+        "loc": {
+          "column": 13,
+          "file": "test/fixtures/namespace-imports.input.ts",
+          "line": 52,
+        },
+        "message": "skipped CSS extraction — could not resolve "style.width" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 1323,
+      },
+    ]
+  `);
+});
+
+test('resolve the exports of `export *`, and skip ambiguous ones', async () => {
+  const { chunk, stylesheets, logs } = await bundleWithRolldown(
+    './test/fixtures/export-star/input.ts',
+    {
+      external: ['external-tokens'],
+      plugins: [
+        {
+          name: 'virtual-icons',
+          resolveId: {
+            filter: { id: /^virtual:icons$/ },
+            handler: (id) => `\0${id}`,
+          },
+          load: {
+            filter: { id: /^\0virtual:icons$/ },
+            handler: () => "export const icon = 'star';",
+          },
+        },
+      ],
+    },
+  );
+
+  expect(chunk.code).toMatchInlineSnapshot(`
+    "import { fromExternal, fromExternal as reexportedExternal } from "external-tokens";
+    // \\0rolldown/runtime.js
+    var __defProp = Object.defineProperty;
+    var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    var __getOwnPropNames = Object.getOwnPropertyNames;
+    var __hasOwnProp = Object.prototype.hasOwnProperty;
+    var __exportAll = (all, flags) => {
+    	let target = Object.setPrototypeOf({}, null);
+    	for (var name in all) __defProp(target, name, {
+    		get: all[name],
+    		enumerable: true
+    	});
+    	if (!(flags & 1)) __defProp(target, Symbol.toStringTag, { value: "Module" });
+    	return flags & 2 ? target : Object.preventExtensions(target);
+    };
+    var __copyProps = (to, from, except, desc) => {
+    	if (from && typeof from === "object" || typeof from === "function") {
+    		for (let key of __getOwnPropNames(from)) if (!__hasOwnProp.call(to, key) && key !== except) {
+    			desc = __getOwnPropDesc(from, key);
+    			__defProp(to, key, {
+    				get: desc && desc.get && !desc.configurable ? desc.get : () => from[key],
+    				enumerable: !desc || desc.enumerable
+    			});
+    		}
+    	}
+    	return to;
+    };
+    var __reExport = (target, mod, secondTarget) => (__copyProps(target, mod, "default"), secondTarget && __copyProps(secondTarget, mod, "default"));
+    // index.js
+    function css() {
+    	throw new Error("css\`\` should have been transformed by the ecij plugin");
+    }
+    // test/fixtures/imported-style.ts
+    const redClass = "css-348273b1";
+    // test/fixtures/export-star/tokens.ts
+    var tokens_exports = /* @__PURE__ */ __exportAll({
+    	borderStyle: () => borderStyle,
+    	color: () => color,
+    	cursor: () => cursor,
+    	display: () => display$1,
+    	gap: () => 4,
+    	opacity: () => opacity,
+    	radius: () => 2,
+    	textAlign: () => textAlign,
+    	visibility: () => visibility$1,
+    	zIndex: () => 1
+    });
+    const color = "teal";
+    const borderStyle = "solid";
+    const opacity = .5;
+    const textAlign = "center";
+    const cursor = "pointer";
+    const display$1 = "block";
+    const visibility$1 = "hidden";
+    // \\0virtual:icons
+    const icon = "star";
+    // test/fixtures/export-star/barrel.ts
+    var barrel_exports = /* @__PURE__ */ __exportAll({
+    	bgColor: () => bgColor,
+    	borderStyle: () => borderStyle,
+    	color: () => color,
+    	cursor: () => cursor,
+    	display: () => display,
+    	fontSize: () => 16,
+    	fontWeight: () => fontWeight,
+    	gap: () => 4,
+    	icon: () => icon,
+    	inset: () => 8,
+    	opacity: () => opacity,
+    	radius: () => 2,
+    	redClass: () => redClass,
+    	reexportedExternal: () => reexportedExternal,
+    	textAlign: () => textAlign,
+    	tokens: () => tokens_exports,
+    	visibility: () => visibility,
+    	width: () => width,
+    	zIndex: () => 1
+    }, 2);
+    import * as import_external_tokens from "external-tokens";
+    __reExport(barrel_exports, import_external_tokens);
+    __reExport(barrel_exports, barrel_exports);
+    const fontWeight = "normal";
+    function width() {}
+    const { bgColor } = { bgColor: "black" };
+    let visibility;
+    (function(_visibility) {
+    	_visibility.value = "visible";
+    })(visibility || (visibility = {}));
+    const display = "grid";
+    // test/fixtures/export-star/input.ts
+    const starClass = "css-fe0eb918";
+    const ownExportClass = "css-83f2a53a";
+    const sameBindingClass = "css-3381f7d1";
+    const typeOnlyExportsClass = "css-8b31d62e";
+    const erasedExportsClass = "css-87b36e33";
+    const ownFunctionClass = css\`
+      width: \${width}px;
+    \`;
+    const ownDestructuredClass = css\`
+      background: \${bgColor};
+    \`;
+    const ownNamespaceClass = css\`
+      visibility: \${visibility};
+    \`;
+    const ambiguousClass = css\`
+      margin: \${void 0}px;
+    \`;
+    const defaultClass = css\`
+      color: \${barrel_exports.default};
+    \`;
+    const typeOnlyNamespaceClass = css\`
+      gap: \${barrel_exports.typeNs.gap}px;
+    \`;
+    const externalStarClass = css\`
+      color: \${barrel_exports.fromExternal};
+    \`;
+    const externalReexportClass = css\`
+      color: \${reexportedExternal};
+    \`;
+    const externalImportClass = css\`
+      color: \${fromExternal};
+    \`;
+    const virtualStarClass = css\`
+      content: \${icon};
+    \`;
+    export { ambiguousClass, defaultClass, erasedExportsClass, externalImportClass, externalReexportClass, externalStarClass, ownDestructuredClass, ownExportClass, ownFunctionClass, ownNamespaceClass, sameBindingClass, starClass, typeOnlyExportsClass, typeOnlyNamespaceClass, virtualStarClass };
+    "
+  `);
+  expect(stylesheets).toMatchInlineSnapshot(`
+    [
+      ".css-348273b1 {
+      /* red class */
+      color: red;
+    }",
+      ".css-fe0eb918 {
+      font-size: 16px;
+      gap: 4px;
+
+      &.css-348273b1 {
+        color: inherit;
+      }
+    }
+
+    .css-83f2a53a {
+      font-weight: normal;
+    }
+
+    .css-3381f7d1 {
+      margin: 4px;
+      border-color: teal;
+    }
+
+    .css-8b31d62e {
+      color: teal;
+      border-radius: 2px;
+      border-style: solid;
+    }
+
+    .css-87b36e33 {
+      opacity: 0.5;
+      z-index: 1;
+      text-align: center;
+      cursor: pointer;
+      display: grid;
+    }",
+    ]
+  `);
+  expect(logs).toMatchInlineSnapshot(`
+    [
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "67: // Even those without static values → NOT extracted
+    68: export const ownFunctionClass = css\`
+    69:   width: \${barrel.width as unknown as number}px;
+                   ^
+    70: \`;",
+        "hook": "transform",
+        "id": "test/fixtures/export-star/input.ts",
+        "loc": {
+          "column": 11,
+          "file": "test/fixtures/export-star/input.ts",
+          "line": 69,
+        },
+        "message": "skipped CSS extraction — could not resolve "barrel.width" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 2149,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "71: 
+    72: export const ownDestructuredClass = css\`
+    73:   background: \${barrel.bgColor};
+                        ^
+    74: \`;",
+        "hook": "transform",
+        "id": "test/fixtures/export-star/input.ts",
+        "loc": {
+          "column": 16,
+          "file": "test/fixtures/export-star/input.ts",
+          "line": 73,
+        },
+        "message": "skipped CSS extraction — could not resolve "barrel.bgColor" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 2248,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "75: 
+    76: export const ownNamespaceClass = css\`
+    77:   visibility: \${barrel.visibility as unknown as string};
+                        ^
+    78: \`;",
+        "hook": "transform",
+        "id": "test/fixtures/export-star/input.ts",
+        "loc": {
+          "column": 16,
+          "file": "test/fixtures/export-star/input.ts",
+          "line": 77,
+        },
+        "message": "skipped CSS extraction — could not resolve "barrel.visibility" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 2323,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "80: // Different bindings by the same name are ambiguous, even with the same value → NOT extracted
+    81: export const ambiguousClass = css\`
+    82:   margin: \${barrel.spacing}px;
+                    ^
+    83: \`;",
+        "hook": "transform",
+        "id": "test/fixtures/export-star/input.ts",
+        "loc": {
+          "column": 12,
+          "file": "test/fixtures/export-star/input.ts",
+          "line": 82,
+        },
+        "message": "skipped CSS extraction — could not resolve "barrel.spacing" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 2510,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "87:   color: \${
+    88:     // @ts-expect-error -- not exported
+    89:     barrel.default
+            ^
+    90:   };
+    91: \`;",
+        "hook": "transform",
+        "id": "test/fixtures/export-star/input.ts",
+        "loc": {
+          "column": 4,
+          "file": "test/fixtures/export-star/input.ts",
+          "line": 89,
+        },
+        "message": "skipped CSS extraction — could not resolve "barrel.default" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 2678,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "95:   gap: \${
+    96:     // @ts-expect-error -- TypeScript takes the type-only export, which JS does not have
+    97:     barrel.typeNs.gap
+            ^
+    98:   }px;
+    99: \`;",
+        "hook": "transform",
+        "id": "test/fixtures/export-star/input.ts",
+        "loc": {
+          "column": 4,
+          "file": "test/fixtures/export-star/input.ts",
+          "line": 97,
+        },
+        "message": "skipped CSS extraction — could not resolve "barrel.typeNs.gap" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 2892,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "103:   color: \${
+    104:     // @ts-expect-error -- an external module, which is not installed
+    105:     barrel.fromExternal
+             ^
+    106:   };
+    107: \`;",
+        "hook": "transform",
+        "id": "test/fixtures/export-star/input.ts",
+        "loc": {
+          "column": 4,
+          "file": "test/fixtures/export-star/input.ts",
+          "line": 105,
+        },
+        "message": "skipped CSS extraction — could not resolve "barrel.fromExternal" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 3125,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "109: // Nor the values that lead to them → NOT extracted
+    110: export const externalReexportClass = css\`
+    111:   color: \${barrel.reexportedExternal};
+                    ^
+    112: \`;",
+        "hook": "transform",
+        "id": "test/fixtures/export-star/input.ts",
+        "loc": {
+          "column": 11,
+          "file": "test/fixtures/export-star/input.ts",
+          "line": 111,
+        },
+        "message": "skipped CSS extraction — could not resolve "barrel.reexportedExternal" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 3259,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "113: 
+    114: export const externalImportClass = css\`
+    115:   color: \${fromExternal};
+                    ^
+    116: \`;",
+        "hook": "transform",
+        "id": "test/fixtures/export-star/input.ts",
+        "loc": {
+          "column": 11,
+          "file": "test/fixtures/export-star/input.ts",
+          "line": 115,
+        },
+        "message": "skipped CSS extraction — could not resolve "fromExternal" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 3342,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "120:   content: \${
+    121:     // @ts-expect-error -- a virtual module, which has no file
+    122:     barrel.icon
+             ^
+    123:   };
+    124: \`;",
+        "hook": "transform",
+        "id": "test/fixtures/export-star/input.ts",
+        "loc": {
+          "column": 4,
+          "file": "test/fixtures/export-star/input.ts",
+          "line": 122,
+        },
+        "message": "skipped CSS extraction — could not resolve "barrel.icon" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 3561,
+      },
+      {
+        "code": "NAMESPACE_CONFLICT",
+        "exporter": "test/fixtures/export-star/barrel.ts",
+        "id": "test/fixtures/export-star/barrel.ts",
+        "ids": [
+          "test/fixtures/export-star/reexports-a.ts",
+          "test/fixtures/export-star/reexports-b.ts",
+        ],
+        "loc": {
+          "column": 13,
+          "file": "test/fixtures/export-star/barrel.ts",
+          "line": 6,
+        },
+        "message": "[NAMESPACE_CONFLICT] Conflicting namespaces: "test/fixtures/export-star/barrel.ts" re-exports "spacing" from one of the modules "test/fixtures/export-star/reexports-a.ts" and "test/fixtures/export-star/reexports-b.ts" (will be ignored).
+       ╭─[ test/fixtures/export-star/reexports-a.ts:6:14 ]
+       │
+     6 │ export const spacing = 8;
+       │              ───┬───  
+       │                 ╰───── One matching export is here.
+       │
+       ├─[ test/fixtures/export-star/reexports-b.ts:8:14 ]
+       │
+     8 │ export const spacing = 8;
+       │              ───┬───  
+       │                 ╰───── One matching export is here.
+    ───╯
+    ",
+        "pos": 223,
       },
     ]
   `);
@@ -883,7 +1990,7 @@ test('skip empty css blocks', async () => {
 
   expect(result.js).toMatchInlineSnapshot(`
     "// test/fixtures/empty-css.input.ts
-    var emptyClass = (() => "css-f993173e")();
+    var emptyClass = "css-f993173e";
     export { emptyClass };"
   `);
 
@@ -902,68 +2009,85 @@ test('variable scoping and shadowing', async () => {
     	throw new Error("css\`\` should have been transformed by the ecij plugin");
     }
     // test/fixtures/scoping.input.ts
-    var topLevelStyle = (() => "css-0195f7e3")();
+    var topLevelStyle = "css-0195f7e3";
     function functionShadow() {
-    	return (() => "css-411204c9")();
+    	return "css-411204c9";
     }
-    var afterFunctionShadow = (() => "css-8a8b8960")();
+    var afterFunctionShadow = "css-8a8b8960";
     function level1() {
     	function level2() {
     		function level3() {
-    			return (() => "css-659695df")();
+    			return "css-659695df";
     		}
     		return {
-    			l2style: (() => "css-3d6fa251")(),
+    			l2style: "css-3d6fa251",
     			level3: level3()
     		};
     	}
     	return {
-    		l1style: (() => "css-cde0a254")(),
+    		l1style: "css-cde0a254",
     		level2: level2()
     	};
     }
-    var afterNestedFunctions = (() => "css-99472906")();
+    var afterNestedFunctions = "css-99472906";
     var arrowShadow = () => {
-    	return (() => "css-17f33205")();
+    	return "css-17f33205";
     };
-    var afterArrowShadow = (() => "css-51830571")();
+    var afterArrowShadow = "css-51830571";
     function blockScope() {
-    	const beforeBlock = (() => "css-ccba37a0")();
-    	console.log((() => "css-6735f3b4")());
+    	const beforeBlock = "css-ccba37a0";
+    	console.log("css-6735f3b4");
     	return {
     		beforeBlock,
-    		afterBlock: (() => "css-65e6a255")()
+    		afterBlock: "css-65e6a255"
     	};
     }
     function shadowsImport() {
-    	return (() => "css-225f18cd")();
+    	return "css-225f18cd";
     }
-    var usesImport = (() => "css-61cf5dea")();
-    var usesImportedClass = (() => "css-4d5166f1")();
+    var usesImport = "css-61cf5dea";
+    var usesImportedClass = "css-4d5166f1";
     function shadowsCssClass() {
-    	(() => "css-391f07e4")();
-    	return (() => "css-9ce6da78")();
+    	return "css-9ce6da78";
     }
-    var usesBaseClass = (() => "css-ffc7c674")();
+    var usesBaseClass = "css-ffc7c674";
     function varDeclaration() {
     	return css\`
         color: \${"magenta"};
       \`;
     }
-    var afterVarDecl = (() => "css-5519aacd")();
-    function sequentialBlocks() {
-    	console.log((() => "css-863e4bc2")());
-    	console.log((() => "css-a3203fd7")());
-    	return (() => "css-8d336c51")();
+    var afterVarDecl = "css-5519aacd";
+    function multiShadow() {
+    	return "css-6946e38a";
     }
-    var finalModuleStyle = (() => "css-77dc14f7")();
-    export { afterArrowShadow, afterFunctionShadow, afterNestedFunctions, afterVarDecl, arrowShadow, blockScope, finalModuleStyle, functionShadow, level1, sequentialBlocks, shadowsCssClass, shadowsImport, topLevelStyle, usesBaseClass, usesImport, usesImportedClass, varDeclaration };"
+    var afterMultiShadow = "css-dd6f0f89";
+    function sequentialBlocks() {
+    	console.log("css-4156e44e");
+    	console.log("css-1890c5b2");
+    	return "css-980c7373";
+    }
+    function deeplyNested() {
+    	const outerFn = () => {
+    		function inner() {
+    			console.log("css-81becece");
+    			return "css-5866845a";
+    		}
+    		return {
+    			arrowStyle: "css-92f15a0f",
+    			inner: inner()
+    		};
+    	};
+    	return {
+    		outerStyle: "css-373046c6",
+    		outerFn: outerFn()
+    	};
+    }
+    var finalModuleStyle = "css-157eeb32";
+    export { afterArrowShadow, afterFunctionShadow, afterMultiShadow, afterNestedFunctions, afterVarDecl, arrowShadow, blockScope, deeplyNested, finalModuleStyle, functionShadow, level1, multiShadow, sequentialBlocks, shadowsCssClass, shadowsImport, topLevelStyle, usesBaseClass, usesImport, usesImportedClass, varDeclaration };"
   `);
   expect(result.css).toMatchInlineSnapshot(`
-    ".css-9cfab70f {
-      /* accent */
-      background: crimson;
-      font-size: 14px;
+    ".css-3e6bfd87 {
+      display: flex;
     }.css-0195f7e3 {
       color: red;
       font-size: 16px;
@@ -1024,12 +2148,12 @@ test('variable scoping and shadowing', async () => {
     }
 
     .css-61cf5dea {
-      color: crimson;
-      font-size: 14px;
+      color: teal;
+      font-size: 20px;
     }
 
     .css-4d5166f1 {
-      &.css-9cfab70f {
+      &.css-3e6bfd87 {
         display: block;
       }
     }
@@ -1058,19 +2182,47 @@ test('variable scoping and shadowing', async () => {
       color: red;
     }
 
-    .css-863e4bc2 {
+    .css-6946e38a {
+      color: silver;
+        font-size: 32px;
+        font-weight: 100;
+    }
+
+    .css-dd6f0f89 {
+      color: red;
+      font-size: 16px;
+      font-weight: bold;
+    }
+
+    .css-4156e44e {
       color: navy;
     }
 
-    .css-a3203fd7 {
+    .css-1890c5b2 {
       color: olive;
     }
 
-    .css-8d336c51 {
+    .css-980c7373 {
       color: red;
     }
 
-    .css-77dc14f7 {
+    .css-81becece {
+      color: ivory;
+    }
+
+    .css-5866845a {
+      color: wheat;
+    }
+
+    .css-92f15a0f {
+      color: salmon;
+    }
+
+    .css-373046c6 {
+      color: coral;
+    }
+
+    .css-157eeb32 {
       color: red;
       font-size: 16px;
       font-weight: bold;
@@ -1096,7 +2248,7 @@ test('variable scoping and shadowing', async () => {
         "message": "skipped CSS extraction — could not resolve "color" to a static string or number",
         "plugin": "ecij",
         "pluginCode": "UNRESOLVED_INTERPOLATION",
-        "pos": 2183,
+        "pos": 2199,
       },
     ]
   `);
@@ -1126,19 +2278,19 @@ test('advanced scoping: function parameters, for-of/in, catch, static blocks', a
       color: \${color};
     \`;
     function paramPartialShadow(color) {
-    	return (() => "css-72a8e6d6")();
+    	return "css-72a8e6d6";
     }
     function forOfShadow() {
     	for (const color of ["blue", "green"]) console.log(css\`
           color: \${color};
         \`);
-    	return (() => "css-6243fe14")();
+    	return "css-6243fe14";
     }
     function forInShadow() {
     	for (const color in { blue: 1 }) console.log(css\`
           color: \${color};
         \`);
-    	return (() => "css-330916ac")();
+    	return "css-330916ac";
     }
     function catchShadow() {
     	try {
@@ -1148,7 +2300,7 @@ test('advanced scoping: function parameters, for-of/in, catch, static blocks', a
           color: \${color};
         \`);
     	}
-    	return (() => "css-a30d4f0f")();
+    	return "css-a30d4f0f";
     }
     function letNoInit() {
     	return css\`
@@ -1169,12 +2321,12 @@ test('advanced scoping: function parameters, for-of/in, catch, static blocks', a
     	for (let color = "blue"; color !== "done"; color = "done") console.log(css\`
           color: \${color};
         \`);
-    	return (() => "css-f19ded5e")();
+    	return "css-f19ded5e";
     }
     var MyClass = class MyClass {
     	static style;
     	static {
-    		MyClass.style = (() => "css-5f19011e")();
+    		MyClass.style = "css-5f19011e";
     	}
     };
     function fnDeclShadow() {
@@ -1190,7 +2342,7 @@ test('advanced scoping: function parameters, for-of/in, catch, static blocks', a
       \`;
     }
     function fnExprName() {
-    	return (() => "css-c8fe0069")();
+    	return "css-c8fe0069";
     }
     var fnExprNameInner = function color() {
     	return css\`
@@ -1203,7 +2355,7 @@ test('advanced scoping: function parameters, for-of/in, catch, static blocks', a
       \`;
     };
     var classExprName = class color {};
-    var afterClassExpr = (() => "css-9c55bf3b")();
+    var afterClassExpr = "css-9c55bf3b";
     function arrayDestructuring() {
     	const [color] = ["blue"];
     	return css\`
@@ -1220,7 +2372,7 @@ test('advanced scoping: function parameters, for-of/in, catch, static blocks', a
     	for (const [color] of [["blue"]]) console.log(css\`
           color: \${color};
         \`);
-    	return (() => "css-fd3f8093")();
+    	return "css-fd3f8093";
     }
     function destructuredParam({ color }) {
     	return css\`
@@ -1278,9 +2430,9 @@ test('advanced scoping: function parameters, for-of/in, catch, static blocks', a
     }
     function switchScope(value) {
     	switch (value) {
-    		case "a": console.log((() => "css-9c07daeb")());
+    		case "a": console.log("css-9c07daeb");
     	}
-    	return (() => "css-98764909")();
+    	return "css-98764909";
     }
     function tag(_) {
     	return "";
@@ -1309,14 +2461,14 @@ test('advanced scoping: function parameters, for-of/in, catch, static blocks', a
         color: \${"blue"};
       \`;
     }
-    function defaultParamScope(x = (() => "css-338b1b83")()) {
+    function defaultParamScope(x = "css-338b1b83") {
     	return [x, "blue"];
     }
-    function defaultParamVsBodyVar(className = (() => "css-5a8cc836")()) {
+    function defaultParamVsBodyVar(className = "css-5a8cc836") {
     	return [className, "blue"];
     }
     function varDeclaredTemplates() {
-    	var inBlock = (() => "css-ca8623c4")();
+    	var inBlock = "css-ca8623c4";
     	for (const color of ["green", "purple"]) var inLoop = css\`
           color: \${color};
         \`;
@@ -1329,7 +2481,7 @@ test('advanced scoping: function parameters, for-of/in, catch, static blocks', a
         color: \${color};
       \`;
     }
-    var finalModuleCheck = (() => "css-3e026dbd")();
+    var finalModuleCheck = "css-3e026dbd";
     export { MyClass, afterClassExpr, arrayDestructuring, arrayRestShadow, arrowExprParam, arrowParamShadow, booleanLiteralShadow, catchShadow, classDeclShadow, classExprName, classExprNameInner, defaultParam, defaultParamScope, defaultParamVsBodyVar, destructuredParam, finalModuleCheck, fnDeclShadow, fnExprName, fnExprNameInner, forInShadow, forOfDestructuring, forOfShadow, forStatementShadow, letNoInit, nonCssTaggedShadow, nonLiteralInit, objectDestructuring, objectRestShadow, paramPartialShadow, paramShadow, restParamShadow, stableLet, switchScope, varAfterNestedDeclaration, varDeclaredTemplates, varDestructuringInBlock, varForIn, varForOf, varInBlock };"
   `);
   expect(result.css).toMatchInlineSnapshot(`
@@ -2084,13 +3236,12 @@ test('hoisted local bindings declared after the template shadow the (aliased) cs
     	return [shadowed, styled];
     }
     function laterFunction() {
-    	const shadowed = styled\`
-        color: blue;
-      \`;
     	function styled(strings) {
     		return strings.raw.join("");
     	}
-    	return shadowed;
+    	return [styled\`
+        color: blue;
+      \`, styled];
     }
     function laterClass() {
     	const shadowed = styled\`
@@ -2113,14 +3264,14 @@ test('hoisted local bindings declared after the template shadow the (aliased) cs
     	return [inner(), styled];
     }
     function nestedBlock() {
-    	const extracted = (() => "css-3fbc0559")();
+    	const extracted = "css-3fbc0559";
     	{
     		const styled = String.raw;
-    		console.log(styled\`nested\`);
+    		console.log(styled\`nested\`, styled);
     	}
     	return extracted;
     }
-    var moduleLevel = (() => "css-cc02a132")();
+    var moduleLevel = "css-cc02a132";
     export { enclosingScope, laterClass, laterConst, laterFunction, laterVar, moduleLevel, nestedBlock, selfReference };"
   `);
   expect(result.css).toMatchInlineSnapshot(`
@@ -2136,40 +3287,19 @@ test('hoisted local bindings declared after the template shadow the (aliased) cs
 });
 
 test('keep the declarations of TypeScript namespaces out of the module scope', async () => {
-  const logs: RolldownLog[] = [];
-  const stylesheets: string[] = [];
-
   // Unlike Vite, Rolldown transforms TypeScript after ecij, which then sees the namespaces
-  const bundle = await rolldown({
-    input: './test/fixtures/namespace-scoping.input.ts',
-    plugins: [
-      ecij(),
-      {
-        // Rolldown no longer bundles CSS, so stand in for a CSS plugin
-        name: 'stylesheets-as-side-effects',
-        transform: {
-          filter: { id: /\.css$/ },
-          handler(code) {
-            stylesheets.push(code);
-            return { code: '', moduleType: 'js', moduleSideEffects: 'no-treeshake' };
-          },
-        },
-      },
-    ],
-    onLog(_level, log) {
-      logs.push(log);
-    },
-  });
-  const { output } = await bundle.generate();
+  const { chunk, stylesheets, logs } = await bundleWithRolldown(
+    './test/fixtures/namespace-scoping.input.ts',
+  );
 
-  expect(output[0].code).toMatchInlineSnapshot(`
+  expect(chunk.code).toMatchInlineSnapshot(`
     "// test/fixtures/namespace-scoping.input.ts
     let Theme;
     (function(_Theme) {
     	_Theme.accent = "red";
     	_Theme.css = String.raw;
     })(Theme || (Theme = {}));
-    const moduleClass = (() => "css-0d370730")();
+    const moduleClass = "css-0d370730";
     export { Theme, moduleClass };
     "
   `);
@@ -2183,8 +3313,129 @@ test('keep the declarations of TypeScript namespaces out of the module scope', a
   expect(logs).toMatchInlineSnapshot(`[]`);
 });
 
-// Inlining the class names would leave the module they were declared in without any used export,
-// dropping it along with its stylesheet, so the plugin emits class names that cannot be inlined
+test('bind the names of TypeScript enums in their scope', async () => {
+  const { chunk, stylesheets, logs } = await bundleWithRolldown(
+    './test/fixtures/enum-scoping.input.ts',
+  );
+
+  expect(chunk.code).toMatchInlineSnapshot(`
+    "// index.js
+    function css() {
+    	throw new Error("css\`\` should have been transformed by the ecij plugin");
+    }
+    // test/fixtures/enum-scoping.input.ts
+    function enumClass() {
+    	return css\`
+        font-weight: \${"normal"};
+      \`;
+    }
+    const moduleClass = "css-416261f7";
+    export { enumClass, moduleClass };
+    "
+  `);
+  expect(stylesheets).toMatchInlineSnapshot(`
+    [
+      ".css-416261f7 {
+      font-weight: bold;
+    }",
+    ]
+  `);
+  expect(logs).toMatchInlineSnapshot(`
+    [
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "12: 
+    13:   return css\`
+    14:     font-weight: \${literals.fontWeight};
+                           ^
+    15:   \`;
+    16: }",
+        "hook": "transform",
+        "id": "test/fixtures/enum-scoping.input.ts",
+        "loc": {
+          "column": 19,
+          "file": "test/fixtures/enum-scoping.input.ts",
+          "line": 14,
+        },
+        "message": "skipped CSS extraction — could not resolve "literals.fontWeight" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 402,
+      },
+    ]
+  `);
+});
+
+test('inject the stylesheet imports after the hashbang and the directive prologue', async () => {
+  const result = await buildWithPlugin('./test/fixtures/prologue.input.ts');
+
+  expect(result.js).toMatchInlineSnapshot(`
+    "#!/usr/bin/env node
+    "use client";
+    // test/fixtures/prologue.input.ts
+    var prologueClass = "css-25cd8d45";
+    export { prologueClass };"
+  `);
+  expect(result.css).toMatchInlineSnapshot(`
+    ".css-25cd8d45 {
+      color: red;
+    }/*$vite$:1*/"
+  `);
+  expect(result.logs).toMatchInlineSnapshot(`[]`);
+});
+
+test('give the inline scripts of an HTML page class names of their own', async () => {
+  const logs: RolldownLog[] = [];
+  const output = await build({
+    configFile: false,
+    root: './test/fixtures/html-entry',
+    logLevel: 'warn',
+    build: {
+      write: false,
+      minify: false,
+      modulePreload: { polyfill: false },
+      rolldownOptions: {
+        onLog(level, log, handler) {
+          if (log.plugin === 'ecij') {
+            logs.push(normalizeLog(log));
+          } else {
+            handler(level, log);
+          }
+        },
+      },
+    },
+    plugins: [ecij()],
+  });
+
+  if (Array.isArray(output) || !('output' in output)) {
+    throw new Error('Expected a single build output');
+  }
+
+  const chunks = output.output;
+  const js = chunks.find((chunk) => chunk.type === 'chunk')?.code;
+  const css = chunks.find(
+    (chunk): chunk is OutputAsset => chunk.type === 'asset' && chunk.fileName.endsWith('.css'),
+  )?.source;
+
+  expect(js).toMatchInlineSnapshot(`
+    "// test/fixtures/html-entry/index.html?html-proxy&index=0.js
+    document.body.classList.add("css-fabcb113");
+    // test/fixtures/html-entry/index.html?html-proxy&index=1.js
+    document.body.classList.add("css-778bc151");
+    "
+  `);
+  expect(css).toMatchInlineSnapshot(`
+    ".css-fabcb113 {
+      color: red;
+    }.css-778bc151 {
+      color: blue;
+    }"
+  `);
+  expect(logs).toMatchInlineSnapshot(`[]`);
+});
+
+// Inlining the class names leaves the module they were declared in without any used export, and
+// Rolldown versions before 1.5 drop it along with its stylesheet
 test.for([true, { mode: 'all' }] as const)(
   'support rolldownOptions.optimization.inlineConst = %o',
   async (inlineConst) => {
@@ -2199,7 +3450,7 @@ test.for([true, { mode: 'all' }] as const)(
 
     expect(result.js).toMatchInlineSnapshot(`
       "// test/fixtures/inline-const.ts
-      console.log((() => "css-90f511d6")());"
+      console.log("css-90f511d6");"
     `);
     expect(result.css).toMatchInlineSnapshot(`
       ".css-90f511d6 {
@@ -2223,7 +3474,7 @@ test('keep extracted CSS when class names are inlined through a barrel', async (
 
   expect(result.js).toMatchInlineSnapshot(`
     "// test/fixtures/inline-const-barrel.ts
-    console.log((() => "css-90f511d6")());"
+    console.log("css-90f511d6");"
   `);
   expect(result.css).toMatchInlineSnapshot(`
     ".css-90f511d6 {
@@ -2251,30 +3502,33 @@ test('keep extracted CSS when class names are inlined through a barrel', async (
         "message": "skipped CSS extraction — could not resolve "color" to a static string or number",
         "plugin": "ecij",
         "pluginCode": "UNRESOLVED_INTERPOLATION",
-        "pos": 2183,
+        "pos": 2199,
       },
     ]
   `);
 });
 
-test('fold class names back into plain strings when minifying', async () => {
-  const fixturePath = './test/fixtures/inline-const.ts';
+// From the second pass, Rolldown also inlines a class name composed in another module, which
+// dropped both modules along with the stylesheet before Rolldown 1.5
+test('keep extracted CSS when class names composed in another module are inlined', async () => {
+  const fixturePath = './test/fixtures/inline-const-composed.ts';
   const result = await buildWithPlugin(fixturePath, undefined, {
-    minify: true,
     rolldownOptions: {
       optimization: {
-        inlineConst: true,
+        inlineConst: { mode: 'all', pass: 2 },
       },
     },
   });
 
   expect(result.js).toMatchInlineSnapshot(`
-    "// test/fixtures/inline-const.ts
-    console.log("css-90f511d6");"
+    "// test/fixtures/inline-const-composed.ts
+    console.log("css-90f511d6 selected");"
   `);
   expect(result.css).toMatchInlineSnapshot(`
-    ".css-90f511d6{border:1px solid #00f;padding:10px}
-    /*$vite$:1*/"
+    ".css-90f511d6 {
+      border: 1px solid blue;
+      padding: 10px;
+    }/*$vite$:1*/"
   `);
   expect(result.logs).toMatchInlineSnapshot(`[]`);
 });
@@ -2287,7 +3541,7 @@ test('classPrefix setting', async () => {
 
   expect(result.js).toMatchInlineSnapshot(`
     "// test/fixtures/basic.input.ts
-    var basicClass = (() => "custom_90f511d6")();
+    var basicClass = "custom_90f511d6";
     export { basicClass };"
   `);
   expect(result.css).toMatchInlineSnapshot(`
@@ -2306,7 +3560,7 @@ test("build modules that interpolate each other's class names", async () => {
 
   expect(result.js).toMatchInlineSnapshot(`
     "// test/fixtures/cycle-a.ts
-    var aClass = (() => "css-61fbc555")();
+    var aClass = "css-61fbc555";
     export { aClass };"
   `);
   expect(result.css).toMatchInlineSnapshot(`
@@ -2323,1006 +3577,164 @@ test("build modules that interpolate each other's class names", async () => {
   expect(result.logs).toMatchInlineSnapshot(`[]`);
 });
 
-test('default, namespace, and re-exported imports/exports', async () => {
-  const fixturePath = './test/fixtures/import-export.input.ts';
-  const result = await buildWithPlugin(fixturePath);
+// A transform recognizes the modules whose transforms wait for it, itself included, by their module
+// IDs, queries included, so it does not wait for them in turn
+test('build modules whose IDs have queries and that wait for each other', async () => {
+  // Load the modules whose IDs have a `?variant` query from their files
+  const options: InputOptions = {
+    plugins: {
+      name: 'query-variants',
+      load: {
+        filter: { id: /\?variant$/ },
+        handler: async (id) => ({
+          code: await readFile(id.slice(0, id.indexOf('?')), 'utf8'),
+          moduleType: 'ts',
+        }),
+      },
+    },
+  };
 
-  // Covers:
-  // - `export default css\`...\``
-  // - `export default <literal>` and `export default <local>`
-  // - `import defaultName from 'mod'`
-  // - `import * as ns from 'mod'` with `${ns.foo}` member access
-  // - `export { x } from 'mod'` and `export { x as y } from 'mod'`
-  // - `export { default as foo } from 'mod'`
-  // - `export { foo as default } from 'mod'`
-  // - `export * from 'mod'` (excludes the default export)
-  // - `export * as ns from 'mod'` accessed through a named import
-  expect(result.js).toMatchInlineSnapshot(`
-    "// test/fixtures/import-export.input.ts
-    var usesDefaultCssClass = (() => "css-b0b5a725")();
-    var usesDefaultLiteral = (() => "css-cba05f2f")();
-    var usesDefaultLocalClass = (() => "css-c157f391")();
-    var usesNamespaceImport = (() => "css-f1972a30")();
-    var usesReexportNamed = (() => "css-068fc5a6")();
-    var usesReexportDefaultAsNamed = (() => "css-49a2e17a")();
-    var usesReexportNamedAsDefault = (() => "css-6677b97e")();
-    var usesStarReexport = (() => "css-51c1a4dd")();
-    var usesNamespaceReexport = (() => "css-258eae2b")();
-    var import_export_input_default = (() => "css-f3bcf2a2")();
-    export { import_export_input_default as default, usesDefaultCssClass, usesDefaultLiteral, usesDefaultLocalClass, usesNamespaceImport, usesNamespaceReexport, usesReexportDefaultAsNamed, usesReexportNamed, usesReexportNamedAsDefault, usesStarReexport };"
-  `);
-  expect(result.css).toMatchInlineSnapshot(`
-    ".css-b500b4f6 {
-      /* default css */
-      border: 2px dashed teal;
-    }.css-be832145 {
-      /* default-local */
-      display: grid;
-    }.css-9cfab70f {
-      /* accent */
-      background: crimson;
-      font-size: 14px;
-    }.css-b0b5a725 {
-      /* uses default-css */
-      &.css-b500b4f6 {
-        color: red;
-      }
-    }
+  // A module that looks a value up through a barrel that re-exports it
+  const star = await bundleWithRolldown('./test/fixtures/query-ids/star.ts?variant', options);
 
-    .css-cba05f2f {
-      /* uses default-literal */
-      color: royalblue;
-    }
-
-    .css-c157f391 {
-      /* uses default-local */
-      &.css-be832145 {
-        border: 1px solid;
-      }
-    }
-
-    .css-f1972a30 {
-      /* uses namespace */
-      background: crimson;
-      font-size: 14px;
-
-      &.css-9cfab70f {
-        color: red;
-      }
-    }
-
-    .css-068fc5a6 {
-      /* uses reexport-named */
-      color: crimson;
-
-      &.css-9cfab70f {
-        color: red;
-      }
-    }
-
-    .css-49a2e17a {
-      /* uses reexport-default-as-named */
-      &.css-b500b4f6 {
-        color: red;
-      }
-    }
-
-    .css-6677b97e {
-      /* uses reexport-named-as-default */
-      color: crimson;
-    }
-
-    .css-51c1a4dd {
-      /* uses star-reexport */
-      color: crimson;
-
-      &.css-9cfab70f {
-        color: red;
-      }
-    }
-
-    .css-258eae2b {
-      /* uses namespace-reexport */
-      background: crimson;
-
-      &.css-9cfab70f {
-        color: red;
-      }
-    }
-
-    .css-f3bcf2a2 {
-      /* entry-default */
-      font-size: 12px;
-    }/*$vite$:1*/"
-  `);
-  expect(result.logs).toMatchInlineSnapshot(`[]`);
-});
-
-test('barrel files: `export *` aggregation and explicit-over-star precedence', async () => {
-  const fixturePath = './test/fixtures/barrel.input.ts';
-  const result = await buildWithPlugin(fixturePath);
-
-  // - `aColor` is re-exported from `./barrel-a` via `export *` *and* declared
-  //   locally as `export const aColor = 'locally-overridden'` in the barrel.
-  //   The explicit local export must win.
-  // - `aClass` resolves through `export * from './barrel-a'`
-  // - `bColor`/`bClass` resolve through `export * from './barrel-b'`
-  // - `shared` is exposed by both `export { shared } from './barrel-c'` (c-wins)
-  //   and `export * from './barrel-b'` (b-loses); explicit re-export must win.
-  // - `barrel-nested.ts` re-exports `aClass` again — it should not double up.
-  expect(result.js).toMatchInlineSnapshot(`
-    "// test/fixtures/barrel.input.ts
-    var usesBarrelA = (() => "css-6a28b4b6")();
-    var usesBarrelB = (() => "css-2f855474")();
-    var usesBarrelShared = (() => "css-7c6ff0f4")();
-    var usesBarrelDeep = (() => "css-147baedb")();
-    export { usesBarrelA, usesBarrelB, usesBarrelDeep, usesBarrelShared };"
-  `);
-  expect(result.css).toMatchInlineSnapshot(`
-    ".css-1936cac6 {
-      /* a */
-      color: aqua;
-    }.css-ad2da54d {
-      /* b */
-      color: beige;
-    }.css-6a28b4b6 {
-      /* uses-a */
-      color: locally-overridden;
-
-      &.css-1936cac6 {
-        color: red;
-      }
-    }
-
-    .css-2f855474 {
-      /* uses-b */
-      color: beige;
-
-      &.css-ad2da54d {
-        color: red;
-      }
-    }
-
-    .css-7c6ff0f4 {
-      /* uses-shared */
-      color: c-wins;
-    }
-
-    .css-147baedb {
-      /* uses-deep */
-      color: darkcyan;
-    }/*$vite$:1*/"
-  `);
-  expect(result.logs).toMatchInlineSnapshot(`[]`);
-});
-
-test('namespace edge cases: unknown member, namespace-as-scalar, ns-reexport-as-scalar', async () => {
-  const fixturePath = './test/fixtures/namespace-edge-cases.input.ts';
-  const result = await buildWithPlugin(fixturePath);
-
-  // - `${ns.unknownMember}` should warn that the member couldn't be resolved.
-  // - `${ns}` (namespace import used as scalar) should warn — namespaces have no
-  //   single-value reduction.
-  // - `${reexportedNs}` (a namespace reached through `export * as`, used as
-  //   scalar) should warn for the same reason.
-  expect(result.js).toMatchInlineSnapshot(`
-    "// \\0rolldown/runtime.js
-    var __defProp = Object.defineProperty;
-    var __exportAll = (all, no_symbols) => {
-    	let target = {};
-    	for (var name in all) __defProp(target, name, {
-    		get: all[name],
-    		enumerable: true
-    	});
-    	if (!no_symbols) __defProp(target, Symbol.toStringTag, { value: "Module" });
-    	return target;
-    };
-    // index.js
+  expect(star.chunk.code).toMatchInlineSnapshot(`
+    "// index.js
     function css() {
     	throw new Error("css\`\` should have been transformed by the ecij plugin");
     }
-    // test/fixtures/named-styles.ts
-    var named_styles_exports = /* @__PURE__ */ __exportAll({
-    	accentClass: () => accentClass,
-    	accentColor: () => accentColor,
-    	accentSize: () => 14
-    });
-    var accentColor = "crimson";
-    var accentClass = (() => "css-9cfab70f")();
-    // test/fixtures/namespace-edge-cases.input.ts
-    var missingMember = css\`
-      color: \${void 0};
+    // test/fixtures/query-ids/star.ts?variant
+    const color = "red";
+    const starClass = css\`
+      color: \${"red"};
     \`;
-    var namespaceAsScalar = css\`
-      color: \${named_styles_exports};
-    \`;
-    var namespaceReexportAsScalar = css\`
-      color: \${named_styles_exports};
-    \`;
-    var starDefaultAsScalar = css\`
-      color: \${void 0};
-    \`;
-    var memberOfValue = css\`
-      color: \${accentColor.length};
-    \`;
-    var memberOfLocal = css\`
-      color: \${{ color: "teal" }.color};
-    \`;
-    export { memberOfLocal, memberOfValue, missingMember, namespaceAsScalar, namespaceReexportAsScalar, starDefaultAsScalar };"
+    export { color, starClass };
+    "
   `);
-  expect(result.css).toMatchInlineSnapshot(`
-    ".css-9cfab70f {
-      /* accent */
-      background: crimson;
-      font-size: 14px;
-    }/*$vite$:1*/"
-  `);
-  expect(result.logs).toMatchInlineSnapshot(`
+  expect(star.stylesheets).toMatchInlineSnapshot(`[]`);
+  expect(star.logs).toMatchInlineSnapshot(`
     [
       {
         "code": "PLUGIN_WARNING",
-        "frame": "4: import * as starOnly from "./star-over-default";
-    5: export const missingMember = css\`
-    6:   color: \${namedStyles.unknownMember};
-                  ^
-    7: \`;
-    8: export const namespaceAsScalar = css\`",
+        "frame": "10:   color: \${
+    11:     // @ts-expect-error -- TypeScript does not resolve the module that the barrel re-exports
+    12:     barrel.color
+            ^
+    13:   };
+    14: \`;",
         "hook": "transform",
-        "id": "test/fixtures/namespace-edge-cases.input.ts",
+        "id": "test/fixtures/query-ids/star.ts?variant",
         "loc": {
-          "column": 11,
-          "file": "test/fixtures/namespace-edge-cases.input.ts",
-          "line": 6,
-        },
-        "message": "skipped CSS extraction — could not resolve "namedStyles.unknownMember" to a static string or number",
-        "plugin": "ecij",
-        "pluginCode": "UNRESOLVED_INTERPOLATION",
-        "pos": 217,
-      },
-      {
-        "code": "PLUGIN_WARNING",
-        "frame": " 7: \`;
-     8: export const namespaceAsScalar = css\`
-     9:   color: \${namedStyles};
-                   ^
-    10: \`;
-    11: export const namespaceReexportAsScalar = css\`",
-        "hook": "transform",
-        "id": "test/fixtures/namespace-edge-cases.input.ts",
-        "loc": {
-          "column": 11,
-          "file": "test/fixtures/namespace-edge-cases.input.ts",
-          "line": 9,
-        },
-        "message": "skipped CSS extraction — could not resolve "namedStyles" to a static string or number",
-        "plugin": "ecij",
-        "pluginCode": "UNRESOLVED_INTERPOLATION",
-        "pos": 297,
-      },
-      {
-        "code": "PLUGIN_WARNING",
-        "frame": "10: \`;
-    11: export const namespaceReexportAsScalar = css\`
-    12:   color: \${styles};
-                   ^
-    13: \`;
-    14: export const starDefaultAsScalar = css\`",
-        "hook": "transform",
-        "id": "test/fixtures/namespace-edge-cases.input.ts",
-        "loc": {
-          "column": 11,
-          "file": "test/fixtures/namespace-edge-cases.input.ts",
+          "column": 4,
+          "file": "test/fixtures/query-ids/star.ts?variant",
           "line": 12,
         },
-        "message": "skipped CSS extraction — could not resolve "styles" to a static string or number",
+        "message": "skipped CSS extraction — could not resolve "barrel.color" to a static string or number",
         "plugin": "ecij",
         "pluginCode": "UNRESOLVED_INTERPOLATION",
-        "pos": 371,
-      },
-      {
-        "code": "PLUGIN_WARNING",
-        "frame": "13: \`;
-    14: export const starDefaultAsScalar = css\`
-    15:   color: \${starOnly.default};
-                   ^
-    16: \`;
-    17: export const memberOfValue = css\`",
-        "hook": "transform",
-        "id": "test/fixtures/namespace-edge-cases.input.ts",
-        "loc": {
-          "column": 11,
-          "file": "test/fixtures/namespace-edge-cases.input.ts",
-          "line": 15,
-        },
-        "message": "skipped CSS extraction — could not resolve "starOnly.default" to a static string or number",
-        "plugin": "ecij",
-        "pluginCode": "UNRESOLVED_INTERPOLATION",
-        "pos": 434,
-      },
-      {
-        "code": "PLUGIN_WARNING",
-        "frame": "16: \`;
-    17: export const memberOfValue = css\`
-    18:   color: \${namedStyles.accentColor.length};
-                   ^
-    19: \`;
-    20: const theme = { color: "teal" };",
-        "hook": "transform",
-        "id": "test/fixtures/namespace-edge-cases.input.ts",
-        "loc": {
-          "column": 11,
-          "file": "test/fixtures/namespace-edge-cases.input.ts",
-          "line": 18,
-        },
-        "message": "skipped CSS extraction — could not resolve "namedStyles.accentColor.length" to a static string or number",
-        "plugin": "ecij",
-        "pluginCode": "UNRESOLVED_INTERPOLATION",
-        "pos": 501,
-      },
-      {
-        "code": "PLUGIN_WARNING",
-        "frame": "20: const theme = { color: "teal" };
-    21: export const memberOfLocal = css\`
-    22:   color: \${theme.color};
-                   ^
-    23: \`;",
-        "hook": "transform",
-        "id": "test/fixtures/namespace-edge-cases.input.ts",
-        "loc": {
-          "column": 11,
-          "file": "test/fixtures/namespace-edge-cases.input.ts",
-          "line": 22,
-        },
-        "message": "skipped CSS extraction — could not resolve "theme.color" to a static string or number",
-        "plugin": "ecij",
-        "pluginCode": "UNRESOLVED_INTERPOLATION",
-        "pos": 615,
+        "pos": 420,
       },
     ]
   `);
-});
 
-test('self-referencing barrel resolves without deadlocking', async () => {
-  const fixturePath = './test/fixtures/self-barrel.input.ts';
-  const result = await buildWithPlugin(fixturePath);
+  // Modules that interpolate each other's values
+  const cycle = await bundleWithRolldown('./test/fixtures/query-ids/cycle-a.ts?variant', options);
 
-  // The barrel `export *`s the entry itself; probing that star source must not
-  // `context.load` the in-flight module (which would deadlock the build), and
-  // `tokenColor` must still resolve through the barrel's other star source.
-  expect(result.js).toMatchInlineSnapshot(`
-    "// test/fixtures/self-barrel.input.ts
-    var usesOwnClassViaBarrel = (() => "css-9b19c72e")();
-    var selfBarrelClass = (() => "css-c56ec1a2")();
-    export { selfBarrelClass, usesOwnClassViaBarrel };"
+  expect(cycle.chunk.code).toMatchInlineSnapshot(`
+    "// test/fixtures/query-ids/cycle-a.ts?variant
+    const aValue = "blue";
+    const cycleClass = "css-71dd6668";
+    export { aValue, cycleClass };
+    "
   `);
-  expect(result.css).toMatchInlineSnapshot(`
-    ".css-9b19c72e {
-      &.css-c56ec1a2 {
-        color: red;
-      }
-    }
-
-    .css-c56ec1a2 {
-      /* self-barrel */
-      color: teal;
-    }/*$vite$:1*/"
-  `);
-  expect(result.logs).toMatchInlineSnapshot(`[]`);
-});
-
-test('external modules in `export *` chains are skipped gracefully', async () => {
-  const fixturePath = './test/fixtures/external-star.input.ts';
-  const result = await buildWithPlugin(fixturePath, undefined, {
-    rolldownOptions: { external: ['@acme/tokens'] },
-  });
-
-  // The barrel's first star source is external — it cannot be parsed and must
-  // not be loaded; `brandColor` resolves from the local star source instead.
-  expect(result.js).toMatchInlineSnapshot(`
-    "import { accentColor as externalAccent, brandColor } from "@acme/tokens";
-    // index.js
-    function css() {
-    	throw new Error("css\`\` should have been transformed by the ecij plugin");
-    }
-    // test/fixtures/external-star.input.ts
-    var usesExternalBarrel = (() => "css-ff9a316e")();
-    var usesExternalImport = css\`
-      color: \${brandColor};
-    \`;
-    var usesExternalReexport = css\`
-      color: \${externalAccent};
-    \`;
-    export { usesExternalBarrel, usesExternalImport, usesExternalReexport };"
-  `);
-  expect(result.css).toMatchInlineSnapshot(`
-    ".css-ff9a316e {
-      /* uses external-barrel */
-      color: goldenrod;
-    }/*$vite$:1*/"
-  `);
-  expect(result.logs).toMatchInlineSnapshot(`
+  expect(cycle.stylesheets).toMatchInlineSnapshot(`
     [
-      {
-        "code": "PLUGIN_WARNING",
-        "frame": " 7: \`;
-     8: export const usesExternalImport = css\`
-     9:   color: \${externalBrand};
-                   ^
-    10: \`;
-    11: export const usesExternalReexport = css\`",
-        "hook": "transform",
-        "id": "test/fixtures/external-star.input.ts",
-        "loc": {
-          "column": 11,
-          "file": "test/fixtures/external-star.input.ts",
-          "line": 9,
-        },
-        "message": "skipped CSS extraction — could not resolve "externalBrand" to a static string or number",
-        "plugin": "ecij",
-        "pluginCode": "UNRESOLVED_INTERPOLATION",
-        "pos": 297,
-      },
-      {
-        "code": "PLUGIN_WARNING",
-        "frame": "10: \`;
-    11: export const usesExternalReexport = css\`
-    12:   color: \${externalAccent};
-                   ^
-    13: \`;",
-        "hook": "transform",
-        "id": "test/fixtures/external-star.input.ts",
-        "loc": {
-          "column": 11,
-          "file": "test/fixtures/external-star.input.ts",
-          "line": 12,
-        },
-        "message": "skipped CSS extraction — could not resolve "externalAccent" to a static string or number",
-        "plugin": "ecij",
-        "pluginCode": "UNRESOLVED_INTERPOLATION",
-        "pos": 368,
-      },
-    ]
-  `);
-});
-
-test('query-suffixed imports (`?raw`, `?url`) resolve from the variant module', async () => {
-  const fixturePath = './test/fixtures/query-import.input.ts';
-  const result = await buildWithPlugin(fixturePath);
-
-  // The resolved ids carry a query, so they denote a different module than the
-  // file on disk — its text for `?raw`, its (inlined) asset URL for `?url` —
-  // whose default export is what the interpolations evaluate to at runtime
-  expect(result.js).toMatchInlineSnapshot(`
-    "// test/fixtures/query-import.input.ts
-    var usesRawImport = (() => "css-18c94c3e")();
-    var usesUrlImport = (() => "css-6c6a73b3")();
-    export { usesRawImport, usesUrlImport };"
-  `);
-  expect(result.css).toMatchInlineSnapshot(`
-    ".css-18c94c3e {
-      /* // Default-exported string literal
-    export default 'royalblue';
-     */
-      color: royalblue;
-    }
-
-    .css-6c6a73b3 {
-      background: url(data:video/mp2t;base64,Ly8gRGVmYXVsdC1leHBvcnRlZCBzdHJpbmcgbGl0ZXJhbApleHBvcnQgZGVmYXVsdCAncm95YWxibHVlJzsK);
-    }/*$vite$:1*/"
-  `);
-  expect(result.logs).toMatchInlineSnapshot(`[]`);
-});
-
-test('explicit exports with non-static values shadow `export *` sources', async () => {
-  const fixturePath = './test/fixtures/star-precedence.input.ts';
-  const result = await buildWithPlugin(fixturePath);
-
-  // The barrel explicitly exports `tone = computeTone()` (not statically
-  // resolvable) while `export *` provides a static `tone` from another module.
-  // Per ESM the explicit export wins, so the plugin must warn and skip rather
-  // than bake the star source's 'aqua'.
-  expect(result.js).toMatchInlineSnapshot(`
-    "// index.js
-    function css() {
-    	throw new Error("css\`\` should have been transformed by the ecij plugin");
-    }
-    // test/fixtures/star-precedence.ts
-    function computeTone() {
-    	return "runtime-only";
-    }
-    // test/fixtures/star-precedence.input.ts
-    var usesShadowedTone = css\`
-      /* uses shadowed-tone */
-      color: \${computeTone()};
-    \`;
-    export { usesShadowedTone };"
-  `);
-  expect(result.css).toMatchInlineSnapshot(`undefined`);
-  expect(result.logs).toMatchInlineSnapshot(`
-    [
-      {
-        "code": "PLUGIN_WARNING",
-        "frame": "3: export const usesShadowedTone = css\`
-    4:   /* uses shadowed-tone */
-    5:   color: \${tone};
-                  ^
-    6: \`;",
-        "hook": "transform",
-        "id": "test/fixtures/star-precedence.input.ts",
-        "loc": {
-          "column": 11,
-          "file": "test/fixtures/star-precedence.input.ts",
-          "line": 5,
-        },
-        "message": "skipped CSS extraction — could not resolve "tone" to a static string or number",
-        "plugin": "ecij",
-        "pluginCode": "UNRESOLVED_INTERPOLATION",
-        "pos": 145,
-      },
-    ]
-  `);
-});
-
-test('import/export hardening: default passthrough, chained namespaces, static default exports', async () => {
-  const fixturePath = './test/fixtures/import-export-hardening.input.ts';
-  const result = await buildWithPlugin(fixturePath);
-
-  // Covers:
-  // - `import d from 'mod'; export { d };` resolving to mod's *default* export
-  //   (not the decoy named export with the same name)
-  // - `export * as ns` reached through a chained named re-export
-  // - `export * as ns` reached through an `export *` hop
-  // - nested namespace member access (`ns.inner.member`)
-  // - `export default -5` (signed number literal)
-  // - `export default css\`...\` as string` (wrapped css tagged template)
-  expect(result.js).toMatchInlineSnapshot(`
-    "// index.js
-    function css() {
-    	throw new Error("css\`\` should have been transformed by the ecij plugin");
-    }
-    // test/fixtures/export-default-forward.ts
-    var export_default_forward_default = tone;
-    var tone = "peru";
-    // test/fixtures/export-default-function.ts
-    function defaultFunction() {
-    	return "runtime-only";
-    }
-    // test/fixtures/import-export-hardening.input.ts
-    var usesPassthroughDefault = (() => "css-f8cd4db8")();
-    var usesChainedNamespace = (() => "css-dc153ecc")();
-    var usesStarChainedNamespace = (() => "css-d6528605")();
-    var usesNestedNamespaceMember = (() => "css-e6f5d50f")();
-    var usesNegativeDefault = (() => "css-8f4583c7")();
-    var usesWrappedDefaultCss = (() => "css-12e33db5")();
-    var usesForwardDefault = css\`
-      /* uses forward-default */
-      color: \${export_default_forward_default};
-    \`;
-    var usesDefaultFunction = css\`
-      /* uses default-function */
-      color: \${defaultFunction};
-    \`;
-    var usesReexportedNamespaceImport = (() => "css-ce13474f")();
-    export { usesChainedNamespace, usesDefaultFunction, usesForwardDefault, usesNegativeDefault, usesNestedNamespaceMember, usesPassthroughDefault, usesReexportedNamespaceImport, usesStarChainedNamespace, usesWrappedDefaultCss };"
-  `);
-  expect(result.css).toMatchInlineSnapshot(`
-    ".css-9cfab70f {
-      /* accent */
-      background: crimson;
-      font-size: 14px;
-    }.css-00c96deb {
-      /* wrapped-default */
-      display: flex;
-    }.css-f8cd4db8 {
-      /* uses passthrough-default */
-      color: mediumseagreen;
-    }
-
-    .css-dc153ecc {
-      /* uses chained-namespace */
-      color: crimson;
-    }
-
-    .css-d6528605 {
-      /* uses star-chained-namespace */
-      font-size: 14px;
-    }
-
-    .css-e6f5d50f {
-      /* uses nested-namespace-member */
-      background: crimson;
-
-      &.css-9cfab70f {
-        color: red;
-      }
-    }
-
-    .css-8f4583c7 {
-      /* uses negative-default */
-      margin: -5px;
-    }
-
-    .css-12e33db5 {
-      /* uses wrapped-default-css */
-      &.css-00c96deb {
-        color: red;
-      }
-    }
-
-    .css-ce13474f {
-      /* uses reexported-namespace-import */
-      color: crimson;
-    }/*$vite$:1*/"
-  `);
-  expect(result.logs).toMatchInlineSnapshot(`
-    [
-      {
-        "code": "PLUGIN_WARNING",
-        "frame": "41: export const usesForwardDefault = css\`
-    42:   /* uses forward-default */
-    43:   color: \${forwardDefault};
-                   ^
-    44: \`;
-    45: export const usesDefaultFunction = css\`",
-        "hook": "transform",
-        "id": "test/fixtures/import-export-hardening.input.ts",
-        "loc": {
-          "column": 11,
-          "file": "test/fixtures/import-export-hardening.input.ts",
-          "line": 43,
-        },
-        "message": "skipped CSS extraction — could not resolve "forwardDefault" to a static string or number",
-        "plugin": "ecij",
-        "pluginCode": "UNRESOLVED_INTERPOLATION",
-        "pos": 1398,
-      },
-      {
-        "code": "PLUGIN_WARNING",
-        "frame": "45: export const usesDefaultFunction = css\`
-    46:   /* uses default-function */
-    47:   color: \${defaultFunction};
-                   ^
-    48: \`;
-    49: export const usesReexportedNamespaceImport = css\`",
-        "hook": "transform",
-        "id": "test/fixtures/import-export-hardening.input.ts",
-        "loc": {
-          "column": 11,
-          "file": "test/fixtures/import-export-hardening.input.ts",
-          "line": 47,
-        },
-        "message": "skipped CSS extraction — could not resolve "defaultFunction" to a static string or number",
-        "plugin": "ecij",
-        "pluginCode": "UNRESOLVED_INTERPOLATION",
-        "pos": 1499,
-      },
-    ]
-  `);
-});
-
-test('ambiguous `export *` names are not silently resolved', async () => {
-  const fixturePath = './test/fixtures/ambiguous.input.ts';
-  const result = await buildWithPlugin(fixturePath);
-
-  // `accent` is provided by two star sources with different bindings — per
-  // ESM the name is ambiguous and excluded from the namespace object, so the
-  // plugin must warn instead of picking the first source's value.
-  expect(result.js).toMatchInlineSnapshot(`
-    "// index.js
-    function css() {
-    	throw new Error("css\`\` should have been transformed by the ecij plugin");
-    }
-    // test/fixtures/ambiguous.input.ts
-    var usesAmbiguous = css\`
-      color: \${void 0};
-    \`;
-    var usesNestedAmbiguous = css\`
-      color: \${void 0};
-    \`;
-    export { usesAmbiguous, usesNestedAmbiguous };"
-  `);
-  expect(result.css).toMatchInlineSnapshot(`undefined`);
-  expect(result.logs).toMatchInlineSnapshot(`
-    [
-      {
-        "code": "PLUGIN_WARNING",
-        "frame": "3: import * as outer from "./ambiguous-outer";
-    4: export const usesAmbiguous = css\`
-    5:   color: \${ambiguous.accent};
-                  ^
-    6: \`;
-    7: export const usesNestedAmbiguous = css\`",
-        "hook": "transform",
-        "id": "test/fixtures/ambiguous.input.ts",
-        "loc": {
-          "column": 11,
-          "file": "test/fixtures/ambiguous.input.ts",
-          "line": 5,
-        },
-        "message": "skipped CSS extraction — could not resolve "ambiguous.accent" to a static string or number",
-        "plugin": "ecij",
-        "pluginCode": "UNRESOLVED_INTERPOLATION",
-        "pos": 166,
-      },
-      {
-        "code": "PLUGIN_WARNING",
-        "frame": "6: \`;
-    7: export const usesNestedAmbiguous = css\`
-    8:   color: \${outer.accent};
-                  ^
-    9: \`;",
-        "hook": "transform",
-        "id": "test/fixtures/ambiguous.input.ts",
-        "loc": {
-          "column": 11,
-          "file": "test/fixtures/ambiguous.input.ts",
-          "line": 8,
-        },
-        "message": "skipped CSS extraction — could not resolve "outer.accent" to a static string or number",
-        "plugin": "ecij",
-        "pluginCode": "UNRESOLVED_INTERPOLATION",
-        "pos": 239,
-      },
-    ]
-  `);
-});
-
-test('raw TypeScript (plain rolldown): type-only imports/exports, enums and JSX module types', async () => {
-  // Unlike the Vite pipeline (which strips TypeScript before plugin
-  // transforms run), plain rolldown hands raw TypeScript to the plugin — this
-  // exercises the plugin's own handling of `import type`,
-  // `import { type x }`, `export type { x } from`, `export { type x } from`
-  // and `export type * from`.
-  const logs: RolldownLog[] = [];
-  // Plain rolldown does not bundle CSS itself — collect the virtual CSS
-  // modules the plugin emits instead.
-  const cssModules = new Map<string, string>();
-
-  await using bundle = await rolldown({
-    input: './test/fixtures/typed.input.ts',
-    // `jsx-tokens.js` contains JSX: the plugin must parse it as told, instead of
-    // inferring plain JavaScript from the extension
-    moduleTypes: { '.js': 'jsx' },
-    transform: { jsx: 'react' },
-    plugins: [
-      ecij(),
-      {
-        name: 'collect-css',
-        transform: {
-          filter: { id: /\.css$/ },
-          handler(code, id) {
-            cssModules.set(normalize(id), code);
-            return { code: 'export {};', moduleType: 'js' };
-          },
-        },
-      },
-    ],
-    onLog(level, log, handler) {
-      if (log.plugin === 'ecij') {
-        if (log.id !== undefined) {
-          log.id = normalize(log.id);
-        }
-        if (log.loc?.file !== undefined) {
-          log.loc.file = normalize(log.loc.file);
-        }
-        logs.push(log);
-      } else {
-        handler(level, log);
-      }
-    },
-  });
-
-  const { output } = await bundle.generate({ format: 'es' });
-
-  const jsChunk = output.find((chunk) => chunk.type === 'chunk');
-
-  // `typedTone` must come from the `export *` value ('salmon'), not the
-  // type-only decoy re-exports ('WRONG-decoy-value'), and the type-only
-  // star source must not make the name ambiguous.
-  expect(jsChunk?.code.trim()).toMatchInlineSnapshot(`
-    "// index.js
-    function css() {
-    	throw new Error("css\`\` should have been transformed by the ecij plugin");
-    }
-    // test/fixtures/typed.input.ts
-    const usesTypedTone = (() => "css-ad8768ea")();
-    function enumShadow() {
-    	return css\`
-        color: \${/* @__PURE__ */ function(toneAnnotation) {
-    		toneAnnotation["A"] = "x";
-    		return toneAnnotation;
-    	}({})};
-      \`;
-    }
-    const usesJsxClass = (() => "css-fb9090b7")();
-    export { enumShadow, usesJsxClass, usesTypedTone };"
-  `);
-  expect(cssModules).toMatchInlineSnapshot(`
-    Map {
-      "test/fixtures/jsx-tokens.js.2d7ad1d2.css" => ".css-83fb8267 {
-      /* jsx */
-      color: rebeccapurple;
+      ".css-71dd6668 {
+      color: green;
     }",
-      "test/fixtures/typed.input.ts.74bc1d66.css" => ".css-ad8768ea {
-      /* uses typed-tone */
-      color: salmon;
-      outline-color: plum;
-      width: 12px;
-      border-color: navy;
-    }
-
-    .css-fb9090b7 {
-      &.css-83fb8267 {
-        color: red;
-      }
-    }",
-    }
+    ]
   `);
-  expect(logs).toMatchInlineSnapshot(`
+  expect(cycle.logs).toMatchInlineSnapshot(`
     [
       {
         "code": "PLUGIN_WARNING",
-        "frame": "31:   }
-    32:   return css\`
-    33:     color: \${toneAnnotation as unknown as string};
-                     ^
-    34:   \`;
-    35: }",
+        "frame": " 9: // modules whose IDs have queries are unknown → NOT extracted
+    10: export const bClass = css\`
+    11:   color: \${aValue};
+                   ^
+    12: \`;",
         "hook": "transform",
-        "id": "test/fixtures/typed.input.ts",
+        "id": "test/fixtures/query-ids/cycle-b.ts",
         "loc": {
-          "column": 13,
-          "file": "test/fixtures/typed.input.ts",
-          "line": 33,
+          "column": 11,
+          "file": "test/fixtures/query-ids/cycle-b.ts",
+          "line": 11,
         },
-        "message": "skipped CSS extraction — could not resolve "toneAnnotation" to a static string or number",
+        "message": "skipped CSS extraction — could not resolve "aValue" to a static string or number",
         "plugin": "ecij",
         "pluginCode": "UNRESOLVED_INTERPOLATION",
-        "pos": 1057,
+        "pos": 381,
       },
     ]
   `);
 });
 
-test('sibling modules transformed concurrently resolve each other’s classes', async () => {
-  const fixturePath = './test/fixtures/siblings.input.ts';
-  const result = await buildWithPlugin(fixturePath);
-
-  // The consumer resolves the producer's class while the producer may still
-  // be mid-transform — the load must be awaited (no cycle), never skipped.
-  expect(result.js).toMatchInlineSnapshot(`
-    "// test/fixtures/siblings.input.ts
-    var usesBoth = (() => "css-fe2dd194")();
-    export { usesBoth };"
-  `);
-  expect(result.css).toMatchInlineSnapshot(`
-    ".css-1ad5d685 {
-      /* producer */
-      margin: 4px;
-    }.css-e587a2cb {
-      /* consumer */
-      &.css-1ad5d685 {
-        color: blue;
-      }
-    }.css-fe2dd194 {
-      /* uses-both */
-      &.css-1ad5d685 {
-        color: red;
-      }
-
-      &.css-e587a2cb {
-        color: green;
-      }
-    }/*$vite$:1*/"
-  `);
-  expect(result.logs).toMatchInlineSnapshot(`[]`);
-});
-
-test('failed `export *` probes do not drag their stylesheets in', async () => {
-  const fixturePath = './test/fixtures/barrel-deep-only.input.ts';
-  const result = await buildWithPlugin(fixturePath);
-
-  // Resolving `dColor` probes barrel-a/barrel-b without finding it — their
-  // CSS (/* a */, /* b */) must not appear in the output.
-  expect(result.js).toMatchInlineSnapshot(`
-    "// test/fixtures/barrel-deep-only.input.ts
-    var usesOnlyDeep = (() => "css-ec484d9a")();
-    export { usesOnlyDeep };"
-  `);
-  expect(result.css).toMatchInlineSnapshot(`
-    ".css-ec484d9a {
-      /* uses-only-deep */
-      color: darkcyan;
-    }/*$vite$:1*/"
-  `);
-  expect(result.logs).toMatchInlineSnapshot(`[]`);
-});
-
-test('inline module scripts of an HTML entry are transformed', async () => {
-  // Vite serves an inline `<script type="module">` as
-  // `index.html?html-proxy&index=0.js`: a source module whose id carries a
-  // query, which must not be mistaken for a `?raw`-style variant
-  const logs: RolldownLog[] = [];
-  const output = await build({
-    configFile: false,
-    root: './test/fixtures/html-entry',
-    logLevel: 'warn',
-    build: {
-      write: false,
-      minify: false,
-      rolldownOptions: {
-        onLog(level, log, handler) {
-          if (log.plugin === 'ecij') {
-            logs.push(log);
-          } else {
-            handler(level, log);
-          }
-        },
+test('read the values of a file from its own module, not from those whose IDs have queries', async () => {
+  // Load a `?red` variant of tokens.ts, whose code differs from that of the file, and which imports
+  // from ecij, so that ecij transforms it
+  const result = await bundleWithRolldown('./test/fixtures/query-ids/variant.ts', {
+    plugins: {
+      name: 'red-variant',
+      load: {
+        filter: { id: /\?red$/ },
+        handler: () => ({
+          code: "import { css } from 'ecij';\nexport const color = 'red';\n",
+          moduleType: 'ts',
+        }),
       },
     },
-    plugins: [ecij()],
   });
 
-  // An HTML build has a single output (lib mode yields one per format)
-  if (Array.isArray(output) || !('output' in output)) {
-    throw new Error('Expected a single build output');
-  }
-
-  const chunks = output.output;
-  const js = chunks.find((chunk) => chunk.type === 'chunk')?.code ?? '';
-  const css = chunks.find(
-    (chunk): chunk is OutputAsset => chunk.type === 'asset' && chunk.fileName.endsWith('.css'),
-  )?.source;
-
-  expect(js).toMatch(/document\.body\.className = \(\(\) => "css-[0-9a-f]{8}"\)\(\)/);
-  expect(String(css)).toContain('color: red');
-  expect(logs).toStrictEqual([]);
-});
-
-test('injected imports follow the hashbang and directive prologue', async () => {
-  const fixturePath = './test/fixtures/prologue.input.ts';
-  const result = await buildWithPlugin(fixturePath);
-
-  // `#!…` and `'use client'` are only valid at the very top of the module, so
-  // the stylesheet import has to be inserted after them
-  expect(result.js).toMatchInlineSnapshot(`
-    "#!/usr/bin/env node
-    "use client";
-    // test/fixtures/prologue.input.ts
-    var prologueClass = (() => "css-25cd8d45")();
-    export { prologueClass };"
+  expect(result.chunk.code).toMatchInlineSnapshot(`
+    "// index.js
+    function css() {
+    	throw new Error("css\`\` should have been transformed by the ecij plugin");
+    }
+    // test/fixtures/query-ids/variant.ts
+    const redClass = css\`
+      color: \${"red"};
+    \`;
+    const blueClass = "css-f77176f5";
+    export { blueClass, redClass };
+    "
   `);
-  expect(result.css).toMatchInlineSnapshot(`
-    ".css-25cd8d45 {
-      color: red;
-    }/*$vite$:1*/"
+  expect(result.stylesheets).toMatchInlineSnapshot(`
+    [
+      ".css-f77176f5 {
+      color: blue;
+    }",
+    ]
   `);
-  expect(result.logs).toMatchInlineSnapshot(`[]`);
-});
-
-test('resolve values of virtual modules and query variants in the Vite dev server', async () => {
-  await using server = await createDevServer('./test/fixtures', [
-    {
-      name: 'virtual-tokens',
-      resolveId(id) {
-        return id === 'virtual:tokens' ? '\0virtual:tokens' : null;
+  expect(result.logs).toMatchInlineSnapshot(`
+    [
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": " 8: // queries are unknown → NOT extracted
+     9: export const redClass = css\`
+    10:   color: \${redColor};
+                   ^
+    11: \`;",
+        "hook": "transform",
+        "id": "test/fixtures/query-ids/variant.ts",
+        "loc": {
+          "column": 11,
+          "file": "test/fixtures/query-ids/variant.ts",
+          "line": 10,
+        },
+        "message": "skipped CSS extraction — could not resolve "redColor" to a static string or number",
+        "plugin": "ecij",
+        "pluginCode": "UNRESOLVED_INTERPOLATION",
+        "pos": 369,
       },
-      load(id) {
-        return id === '\0virtual:tokens' ? "export const vcolor = 'orchid';" : null;
-      },
-    },
-  ]);
-  const { client } = server.environments;
-
-  // No file holds a virtual module, and the dev server does not keep the code of the modules
-  // loaded through `this.load()`, so its value comes from its `load` hook
-  const [virtualStylesheet] = await getStylesheets(client, '/dev-virtual.input.ts');
-  await expect(getCode(client, virtualStylesheet!)).resolves.toContain('color: orchid');
-
-  // A `?raw` variant is a module of its own, whose code is the text of the file. Its parse must
-  // not replace the one of the file, which a module transformed afterwards takes values from.
-  await client.transformRequest('/export-default-css.ts');
-  await client.transformRequest('/export-default-css.ts?raw');
-  const stylesheets = await getStylesheets(client, '/dev-query-clobber.input.ts');
-  await expect(getCode(client, stylesheets.at(-1)!)).resolves.toMatch(/&\.css-[0-9a-f]{8} \{/);
+    ]
+  `);
 });

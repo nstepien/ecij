@@ -6,13 +6,27 @@ import type {
   BindingPattern,
   BlockStatement,
   Expression,
+  MemberExpression,
   ModuleExportName,
   ParamPattern,
+  ParenthesizedExpression,
   Program,
   SwitchCase,
   TaggedTemplateExpression,
+  TemplateElement,
+  TemplateLiteral,
+  TSAsExpression,
+  TSNonNullExpression,
+  TSSatisfiesExpression,
+  TSTypeAssertion,
+  UnaryOperator,
 } from '@oxc-project/types';
-import { RolldownMagicString, type Plugin, type TransformPluginContext } from 'rolldown';
+import {
+  RolldownMagicString,
+  type Plugin,
+  type TransformExtraOptions,
+  type TransformPluginContext,
+} from 'rolldown';
 import { makeIdFiltersToMatchWithQuery } from 'rolldown/filter';
 import { parseSync, Visitor } from 'rolldown/utils';
 import type { Vite } from 'vitest/node';
@@ -48,7 +62,7 @@ export interface Configuration {
 
 type MaybePromise<T> = T | Promise<T>;
 
-/** A binding imported by name from another module. */
+/** A binding imported or re-exported by name from another module. */
 interface ImportBinding {
   type: 'ImportBinding';
   source: string;
@@ -56,7 +70,10 @@ interface ImportBinding {
   imported: string;
 }
 
-/** The namespace of another module, imported with `import * as ns`. */
+/**
+ * The namespace of another module, imported with `import * as ns` or re-exported with
+ * `export * as ns from`.
+ */
 interface NamespaceImport {
   type: 'NamespaceImport';
   source: string;
@@ -90,28 +107,46 @@ interface CssTagCandidate {
   scope: Scope;
 }
 
-type ModuleExport =
-  // `export { x }`, `export const x = …`, and `export default`: a binding of the module-level scope
-  | { kind: 'local'; localName: string }
-  // `export { x } from 'mod'`, and the export of a binding imported from 'mod'
-  | { kind: 'reexport'; source: string; imported: string }
-  // `export * as ns from 'mod'`, and the export of `import * as ns from 'mod'`
-  | { kind: 'namespace'; source: string };
-
 interface ParsedFileInfo {
   /** Module ID the file was parsed for, which its imports are resolved from. */
   readonly filePath: string;
   /** The css`` templates to extract in source order, keyed by template. */
   readonly declarations: ReadonlyMap<TaggedTemplateExpression, Declaration>;
-  /** Where the stylesheet imports go: after the hashbang and the directive prologue. */
-  readonly importInsertionPosition: number;
-  /** The exports of the module, keyed by exported name, except those of `export *`. */
-  readonly moduleExports: ReadonlyMap<string, ModuleExport>;
-  /** Sources of `export * from 'mod'`, which provide the other names, except `default`. */
+  /** Local names of the exported bindings, keyed by exported name. */
+  readonly exportedLocalNames: ReadonlyMap<string, string>;
+  /**
+   * Import sources of the `export * from` statements, whose modules export the other names of
+   * this module, except `default`.
+   */
   readonly exportStarSources: readonly string[];
   /** Module-level scope, where the imports and the exported bindings are declared. */
   readonly rootScope: Scope;
+  /** Where the stylesheet imports go: after the hashbang and the directive prologue. */
+  readonly importInsertionPosition: number;
 }
+
+/**
+ * The binding that an export leads to, through the imports and re-exports in between: the binding
+ * `localName` declared in a module, or the namespace of a module, which has no local name.
+ */
+interface ResolvedExport {
+  fileInfo: ParsedFileInfo;
+  localName: string | undefined;
+}
+
+// A value known at build time: a string, class names included, a number, or a big integer, which
+// can be interpolated, or the namespace of a module, represented by its parse, whose members are
+// the exports of the module
+type StaticValue = string | number | bigint | ParsedFileInfo;
+
+// Expressions that have the value of the expression they wrap: parentheses, like `(x)`, and the
+// type assertions of TypeScript, like `x as T`, `x satisfies T`, `x!`, and `<T>x`
+type TransparentExpression =
+  | ParenthesizedExpression
+  | TSAsExpression
+  | TSNonNullExpression
+  | TSSatisfiesExpression
+  | TSTypeAssertion;
 
 // Languages the parser can be told to parse a module as, see `meta.moduleType`
 type ParseLang = 'js' | 'jsx' | 'ts' | 'tsx';
@@ -123,18 +158,25 @@ const JS_TS_FILE_REGEX = /\.[cm]?[jt]sx?$/;
 const NODE_MODULES_REGEX = /\/node_modules\//;
 const D_TS_FILE_REGEX = /\.d\.ts$/;
 
+// Match the named imports from ecij, the only way to import its `css` tag, like
+// `import { css } from 'ecij'`, with or without spaces, as minified code has none
+const ECIJ_IMPORT_REGEX = /\}\s*from\s*["']ecij["']/;
+
 // Match the generated stylesheet IDs, like /src/Button.tsx.1a2b3c4d.css
 const STYLESHEET_ID_REGEX = /\.[0-9a-f]{8}\.css$/;
 
 // The local name of the value of `export default`, as the spec names it, which no identifier can be
 const DEFAULT_EXPORT_LOCAL_NAME = '*default*';
 
-// Queries Vite appends to the IDs of the modules it serves without changing their code, like
-// cache busting. Any other query denotes a module with code of its own, like `?raw` (the text of
-// the file), `?url` (its URL), or `?html-proxy` (an inline script of an HTML page).
-const TRANSPARENT_QUERY_KEYS = new Set(['v', 't', 'import', 'direct', 'used']);
-
 const PARSE_LANGS: ReadonlySet<string> = new Set<ParseLang>(['js', 'jsx', 'ts', 'tsx']);
+
+const TRANSPARENT_EXPRESSION_TYPES: ReadonlySet<string> = new Set<TransparentExpression['type']>([
+  'ParenthesizedExpression',
+  'TSAsExpression',
+  'TSNonNullExpression',
+  'TSSatisfiesExpression',
+  'TSTypeAssertion',
+]);
 
 // Get the project root directory
 const PROJECT_ROOT = cwd();
@@ -154,99 +196,97 @@ function nameOf(name: ModuleExportName): string {
   return name.type === 'Literal' ? name.value : name.name;
 }
 
-// Removes the query of a module ID, like `/src/a.ts?raw` -> `/src/a.ts`
-function stripQuery(id: string): string {
-  const queryIndex = id.indexOf('?');
-  return queryIndex === -1 ? id : id.slice(0, queryIndex);
+// The name of a member accessed with a dot, like `x` in `ns.x`, but not of a computed member, like
+// `ns['x']`, or of a private field
+function staticMemberNameOf(expression: MemberExpression): string | undefined {
+  return !expression.computed && expression.property.type === 'Identifier'
+    ? expression.property.name
+    : undefined;
 }
 
-// The identity of a module, under which its parse and stylesheet are kept: its ID, without the
-// queries that do not change its code
-function moduleKey(id: string): string {
-  const queryIndex = id.indexOf('?');
+// Whether an expression has the value of the expression it wraps, see `TransparentExpression`
+function isTransparent(expression: Expression): expression is TransparentExpression {
+  return TRANSPARENT_EXPRESSION_TYPES.has(expression.type);
+}
 
-  if (queryIndex !== -1) {
-    for (const key of new URLSearchParams(id.slice(queryIndex + 1)).keys()) {
-      if (!TRANSPARENT_QUERY_KEYS.has(key)) return id;
-    }
+// Whether a value can be interpolated, which namespaces cannot
+function isInterpolable(value: StaticValue | undefined): value is string | number | bigint {
+  return value !== undefined && typeof value !== 'object';
+}
+
+// Whether a unary operator is a sign, the only unary operators that resolve
+function isSign(operator: UnaryOperator): operator is '-' | '+' {
+  return operator === '-' || operator === '+';
+}
+
+// Applies a sign to a value, which converts it to a number like JS does, so that `-'5'` is `-5`.
+// Values that are not numbers do not resolve: a class name would be `NaN`, and a namespace throws,
+// like `+` on a big integer.
+function signedValueOf(
+  operator: '-' | '+',
+  value: StaticValue | undefined,
+): number | bigint | undefined {
+  if (typeof value === 'bigint') {
+    return operator === '-' ? -value : undefined;
   }
 
-  return stripQuery(id);
+  if (typeof value !== 'string' && typeof value !== 'number') return;
+
+  const number = Number(value);
+  if (Number.isNaN(number)) return;
+
+  return operator === '-' ? -number : number;
 }
 
-// Vite attaches its environment to plugin contexts, unlike Rolldown
-interface ViteEnvironment {
-  mode: string;
-  pluginContainer: {
-    load(id: string): Promise<string | { code?: string | null } | null | undefined>;
-  };
-}
+// The string of a template literal, like `${gap}px`, from the values of its interpolations, unless
+// one of them cannot be interpolated
+function templateValueOf(
+  quasis: TemplateElement[],
+  values: Array<StaticValue | undefined>,
+): string | undefined {
+  // `cooked` is only `null` for the invalid escapes that only tagged templates allow
+  let text = quasis[0]!.value.cooked!;
 
-// The code of a module that no file holds, like a virtual module or a query variant (`?raw`)
-async function getModuleCode(
-  context: TransformPluginContext,
-  moduleId: string,
-): Promise<string | undefined> {
-  const { environment } = context as { environment?: ViteEnvironment };
+  for (let i = 0; i < values.length; i++) {
+    const value = values[i];
+    if (!isInterpolable(value)) return;
 
-  // Vite's dev server throws on `ModuleInfo.code`, and does not keep the code of the modules loaded
-  // through `this.load()`, so their `load` hooks provide it
-  if (environment?.mode === 'dev') {
-    const loadResult = await environment.pluginContainer.load(moduleId);
-    return (typeof loadResult === 'string' ? loadResult : loadResult?.code) ?? undefined;
+    text += String(value) + quasis[i + 1]!.value.cooked!;
   }
 
-  return context.getModuleInfo(moduleId)?.code ?? undefined;
+  return text;
 }
 
-// The code of an imported module: from its file, or from the module graph for the modules that
-// no file holds, like virtual modules, and query variants, whose code is not the file's
-async function readModuleCode(
-  context: TransformPluginContext,
-  moduleId: string,
-): Promise<string | undefined> {
-  const fileCode = moduleId.includes('?')
+// The name of an identifier, or of a chain of members of one, like `ns.inner.x`, signed or not,
+// like `-gap`, and wrapped or not, like `(gap as number)`, by which warnings refer to the
+// interpolations that do not resolve
+function referenceNameOf(expression: Expression): string | undefined {
+  if (isTransparent(expression)) {
+    return referenceNameOf(expression.expression);
+  }
+
+  if (expression.type === 'Identifier') {
+    return expression.name;
+  }
+
+  if (expression.type === 'UnaryExpression') {
+    if (!isSign(expression.operator)) return;
+
+    const argumentName = referenceNameOf(expression.argument);
+
+    return argumentName === undefined ? undefined : `${expression.operator}${argumentName}`;
+  }
+
+  if (expression.type !== 'MemberExpression') {
+    return;
+  }
+
+  const objectName = referenceNameOf(expression.object);
+  const memberName = staticMemberNameOf(expression);
+
+  return objectName === undefined || memberName === undefined
     ? undefined
-    : await context.fs.readFile(moduleId, { encoding: 'utf8' }).catch(() => undefined);
-
-  return fileCode ?? getModuleCode(context, moduleId);
-}
-
-// Unwraps parentheses and TypeScript type assertions,
-// which do not change the runtime value of an expression.
-function unwrapExpression(expression: Expression): Expression {
-  while (
-    expression.type === 'ParenthesizedExpression' ||
-    expression.type === 'TSAsExpression' ||
-    expression.type === 'TSSatisfiesExpression' ||
-    expression.type === 'TSNonNullExpression' ||
-    expression.type === 'TSTypeAssertion'
-  ) {
-    expression = expression.expression;
-  }
-
-  return expression;
-}
-
-// Splits an identifier, or a chain of members of one, into its name and member names, like
-// `ns.inner.x` into `ns` and `['inner', 'x']`. Computed and optional members are not static.
-function flattenMemberExpression(
-  expression: Expression,
-): { name: string; members: string[] } | undefined {
-  const members: string[] = [];
-  let current = unwrapExpression(expression);
-
-  while (
-    current.type === 'MemberExpression' &&
-    !current.computed &&
-    !current.optional &&
-    current.property.type === 'Identifier'
-  ) {
-    members.unshift(current.property.name);
-    current = unwrapExpression(current.object);
-  }
-
-  return current.type === 'Identifier' ? { name: current.name, members } : undefined;
+    : `${objectName}.${memberName}`;
 }
 
 // The innermost scope of the chain that binds `name`, shadowing outer bindings and imports.
@@ -463,12 +503,10 @@ const SCOPE_VISITOR = new Visitor({
   },
   'StaticBlock:exit': popScope,
 
-  // TypeScript enums bind their name in the containing scope, like classes. Only plain Rolldown
-  // builds hand raw TypeScript over. Ambient declarations bind nothing.
+  // TypeScript enums bind their name in the containing scope, like classes, to an object whose
+  // members are not resolved. Only plain Rolldown builds hand raw TypeScript over.
   TSEnumDeclaration(node) {
-    if (!node.declare) {
-      currentScope.identifiers.set(node.id.name, undefined);
-    }
+    currentScope.identifiers.set(node.id.name, undefined);
   },
 
   // TypeScript namespaces are not supported, but they get a scope of their own, so that their
@@ -499,17 +537,16 @@ const SCOPE_VISITOR = new Visitor({
     }
 
     const localName = node.id.name;
-    const init = node.init === null ? null : unwrapExpression(node.init);
     // Only a `const` has a static value: a `let`/`var` may be reassigned,
     // and a `var` is `undefined` until its declaration has run.
     const isConst = variableDeclarationKinds.at(-1) === 'const';
 
     // Record the initializer of a `const`, resolved on demand, or an unknown
     // value: either way, the binding shadows outer variables
-    targetScope.identifiers.set(localName, isConst && init !== null ? init : undefined);
+    targetScope.identifiers.set(localName, isConst && node.init !== null ? node.init : undefined);
 
-    if (init?.type === 'TaggedTemplateExpression') {
-      addCssTagCandidate(init, localName);
+    if (node.init?.type === 'TaggedTemplateExpression') {
+      addCssTagCandidate(node.init, localName);
     }
   },
 
@@ -575,7 +612,7 @@ export function ecij(configuration?: Configuration | null): Plugin {
    *
    * Key: module ID, Value: parse of the module
    */
-  const parsedFileInfoCache = new Map<string, MaybePromise<ParsedFileInfo>>();
+  const parsedFileInfoCache = new Map<string, MaybePromise<ParsedFileInfo | undefined>>();
 
   /**
    * Generated CSS module IDs for each source file, imported ahead of the stylesheet of any
@@ -593,14 +630,16 @@ export function ecij(configuration?: Configuration | null): Plugin {
   const extractedCssPerFile = new Map<string, string>();
 
   /**
-   * The modules whose CSS interpolates values exported by each file.
+   * The modules whose CSS interpolates values exported by each module.
    *
-   * Key: file path, Value: IDs of the modules interpolating its values
+   * Key: module ID, query included, Value: IDs of the modules interpolating its values, without
+   * their queries
    */
   const dependentsPerFile = new Map<string, Set<string>>();
 
   /**
-   * The module that each running transform is waiting for through `this.load()`.
+   * The module that each running transform is waiting for through `this.load()`. A transform
+   * resolves one value at a time, so it waits for one module at most.
    *
    * Key: module ID, Value: module ID
    */
@@ -622,15 +661,25 @@ export function ecij(configuration?: Configuration | null): Plugin {
 
   /**
    * Parses the code of a file and extracts all relevant information in a single pass.
+   *
+   * `classNameId` is the module ID that the class names are hashed from, the file's by default.
    */
-  function parseFile(filePath: string, code: string, lang?: ParseLang): ParsedFileInfo {
+  function parseFile(
+    filePath: string,
+    code: string,
+    lang?: ParseLang,
+    classNameId = filePath,
+  ): ParsedFileInfo {
     // Parse the code as the language the module was assigned, like JSX in a .js file
     const { program } = parseSync(filePath, code, lang === undefined ? undefined : { lang });
     // Scope tracking: root scope for imports and module-level declarations
     const rootScope: Scope = { identifiers: new Map(), parent: null, isFunctionScope: true };
-    const moduleExports = new Map<string, ModuleExport>();
+    const exportedLocalNames = new Map<string, string>();
     const exportStarSources: string[] = [];
-
+    // Names of the type aliases, interfaces, and type-only imports, which do not exist at runtime
+    const typeNames = new Set<string>();
+    // Names of the namespaces, which exist at runtime, but which the module-level scope leaves out
+    const namespaceNames = new Set<string>();
     // Imports may only follow the hashbang and the directive prologue (`'use client'`), so the
     // stylesheet imports are injected where the first other statement starts
     const importInsertionPosition =
@@ -640,122 +689,146 @@ export function ecij(configuration?: Configuration | null): Plugin {
 
     // Collect the imports and exports from the top-level statements. The parse result's module
     // record lists them too, but converting it to JS objects takes longer than this loop, and
-    // `SCOPE_VISITOR` would also visit the declarations nested in TypeScript namespaces. Type-only
-    // imports and exports are erased, so they bind and export nothing.
+    // `SCOPE_VISITOR` would also visit the declarations nested in TypeScript namespaces.
     for (const statement of program.body) {
-      if (statement.type === 'ImportDeclaration') {
-        if (statement.importKind === 'type') continue;
+      // Type aliases, interfaces, and namespaces, exported or not
+      const node = statement.type === 'ExportNamedDeclaration' ? statement.declaration : statement;
 
+      if (node?.type === 'TSTypeAliasDeclaration' || node?.type === 'TSInterfaceDeclaration') {
+        typeNames.add(node.id.name);
+      } else if (
+        node?.type === 'TSModuleDeclaration' &&
+        node.id.type === 'Identifier' &&
+        !node.declare
+      ) {
+        namespaceNames.add(node.id.name);
+      }
+
+      if (statement.type === 'ImportDeclaration') {
         const source = statement.source.value;
 
         for (const specifier of statement.specifiers) {
-          if (specifier.type === 'ImportNamespaceSpecifier') {
-            rootScope.identifiers.set(specifier.local.name, { type: 'NamespaceImport', source });
-          } else if (specifier.type === 'ImportDefaultSpecifier') {
-            rootScope.identifiers.set(specifier.local.name, {
-              type: 'ImportBinding',
-              source,
-              imported: 'default',
-            });
-          } else if (specifier.importKind !== 'type') {
-            rootScope.identifiers.set(specifier.local.name, {
-              type: 'ImportBinding',
-              source,
-              imported: nameOf(specifier.imported),
-            });
+          // Type-only imports, like `import type { x }` or `import { type x }`, bind no value
+          if (
+            statement.importKind === 'type' ||
+            (specifier.type === 'ImportSpecifier' && specifier.importKind === 'type')
+          ) {
+            typeNames.add(specifier.local.name);
+            continue;
           }
-        }
-      } else if (statement.type === 'ExportNamedDeclaration') {
-        if (statement.exportKind === 'type') continue;
 
-        const source = statement.source?.value;
-
-        for (const specifier of statement.specifiers) {
-          if (specifier.exportKind === 'type') continue;
-
-          moduleExports.set(
-            nameOf(specifier.exported),
-            source === undefined
-              ? { kind: 'local', localName: nameOf(specifier.local) }
-              : { kind: 'reexport', source, imported: nameOf(specifier.local) },
+          rootScope.identifiers.set(
+            specifier.local.name,
+            specifier.type === 'ImportNamespaceSpecifier'
+              ? { type: 'NamespaceImport', source }
+              : {
+                  type: 'ImportBinding',
+                  source,
+                  imported:
+                    specifier.type === 'ImportSpecifier' ? nameOf(specifier.imported) : 'default',
+                },
           );
         }
-
-        const { declaration } = statement;
-
-        // Exported declarations take precedence over `export *` even when their value is unknown
-        if (declaration?.type === 'VariableDeclaration') {
-          for (const { id } of declaration.declarations) {
-            if (id.type === 'Identifier') {
-              moduleExports.set(id.name, { kind: 'local', localName: id.name });
-            } else {
-              // A destructuring pattern exports every binding it declares
-              const patternScope: Scope = {
-                identifiers: new Map(),
-                parent: null,
-                isFunctionScope: true,
-              };
-              recordBindingPattern(id, patternScope);
-
-              for (const name of patternScope.identifiers.keys()) {
-                moduleExports.set(name, { kind: 'local', localName: name });
-              }
-            }
-          }
-        } else if (
-          (declaration?.type === 'FunctionDeclaration' ||
-            declaration?.type === 'ClassDeclaration' ||
-            declaration?.type === 'TSEnumDeclaration') &&
-          declaration.id !== null
-        ) {
-          moduleExports.set(declaration.id.name, { kind: 'local', localName: declaration.id.name });
-        }
-      } else if (statement.type === 'ExportAllDeclaration') {
+      } else if (statement.type === 'ExportNamedDeclaration') {
+        // Type-only exports, like `export type { x }`, types, or `declare` declarations, do not
+        // exist at runtime
         if (statement.exportKind === 'type') continue;
 
-        if (statement.exported === null) {
-          exportStarSources.push(statement.source.value);
-        } else {
-          moduleExports.set(nameOf(statement.exported), {
-            kind: 'namespace',
-            source: statement.source.value,
+        const { source } = statement;
+
+        for (const specifier of statement.specifiers) {
+          // Nor do the type-only specifiers of other exports, like `export { type x }`
+          if (specifier.exportKind === 'type') continue;
+
+          const exportedName = nameOf(specifier.exported);
+
+          if (source === null) {
+            exportedLocalNames.set(exportedName, nameOf(specifier.local));
+            continue;
+          }
+
+          // `export { x as y } from` binds no local name, so the import is bound to `{ y }`, which
+          // no identifier can be, like the `*default*` of `export default`. It leaves out `x`, as
+          // string names could make two `{ x as y }` the same, while `y` is unique in the module.
+          const localName = `{ ${exportedName} }`;
+
+          rootScope.identifiers.set(localName, {
+            type: 'ImportBinding',
+            source: source.value,
+            imported: nameOf(specifier.local),
           });
+          exportedLocalNames.set(exportedName, localName);
+        }
+
+        // Record every exported declaration, even those without a static value, like functions or
+        // destructured variables, as the names that a module exports itself are never taken from
+        // the modules of its `export *`
+        const { declaration } = statement;
+
+        if (declaration?.type === 'VariableDeclaration') {
+          const declaredScope: Scope = {
+            identifiers: new Map(),
+            parent: null,
+            isFunctionScope: true,
+          };
+
+          for (const { id } of declaration.declarations) {
+            recordBindingPattern(id, declaredScope);
+          }
+
+          for (const name of declaredScope.identifiers.keys()) {
+            exportedLocalNames.set(name, name);
+          }
+        } else if (declaration?.id?.type === 'Identifier') {
+          exportedLocalNames.set(declaration.id.name, declaration.id.name);
         }
       } else if (statement.type === 'ExportDefaultDeclaration') {
         // Bind the exported value, unless it is a TypeScript interface, which has none
         if (statement.declaration.type !== 'TSInterfaceDeclaration') {
-          rootScope.identifiers.set(
-            DEFAULT_EXPORT_LOCAL_NAME,
-            unwrapExpression(statement.declaration),
-          );
-          moduleExports.set('default', { kind: 'local', localName: DEFAULT_EXPORT_LOCAL_NAME });
+          rootScope.identifiers.set(DEFAULT_EXPORT_LOCAL_NAME, statement.declaration);
+          exportedLocalNames.set('default', DEFAULT_EXPORT_LOCAL_NAME);
         }
-      }
-    }
+      } else if (statement.type === 'ExportAllDeclaration') {
+        // Type-only re-exports, like `export type * from`, do not exist at runtime either
+        if (statement.exportKind === 'type') continue;
 
-    // The export of an imported binding re-exports it, like in ECMAScript, so that `export *` sees
-    // that two modules export the same binding
-    for (const [exportedName, moduleExport] of moduleExports) {
-      if (moduleExport.kind !== 'local') continue;
+        if (statement.exported === null) {
+          exportStarSources.push(statement.source.value);
+          continue;
+        }
 
-      const binding = rootScope.identifiers.get(moduleExport.localName);
+        // `export * as ns from` binds no local name, so the namespace is bound to `* as ns`, which
+        // no identifier can be, like the `*default*` of `export default`
+        const exportedName = nameOf(statement.exported);
+        const localName = `* as ${exportedName}`;
 
-      if (binding?.type === 'ImportBinding') {
-        moduleExports.set(exportedName, {
-          kind: 'reexport',
-          source: binding.source,
-          imported: binding.imported,
+        rootScope.identifiers.set(localName, {
+          type: 'NamespaceImport',
+          source: statement.source.value,
         });
-      } else if (binding?.type === 'NamespaceImport') {
-        moduleExports.set(exportedName, { kind: 'namespace', source: binding.source });
+        exportedLocalNames.set(exportedName, localName);
       }
     }
 
     const cssTagCandidates = visitProgram(program, rootScope);
 
+    // TypeScript erases `export { x }` when `x` is only a type, so that the modules of `export *`
+    // can export a value by that name. Whether a value shares its name with a type, like a `const`
+    // and a type alias, or a namespace and an interface, is only known once the module-level scope
+    // is populated.
+    for (const [exportedName, localName] of exportedLocalNames) {
+      if (
+        typeNames.has(localName) &&
+        !rootScope.identifiers.has(localName) &&
+        !namespaceNames.has(localName)
+      ) {
+        exportedLocalNames.delete(exportedName);
+      }
+    }
+
     // Convert absolute path to project-relative path and normalize to Unix format
     // to ensure consistent hashes across different build environments (Windows/Unix)
-    const relativePath = relative(PROJECT_ROOT, filePath).replaceAll('\\', '/');
+    const relativePath = relative(PROJECT_ROOT, classNameId).replaceAll('\\', '/');
     const declarations = new Map<TaggedTemplateExpression, Declaration>();
 
     // Every scope is populated now, so tag shadowing can be decided
@@ -781,22 +854,23 @@ export function ecij(configuration?: Configuration | null): Plugin {
     return {
       filePath,
       declarations,
-      importInsertionPosition,
-      moduleExports,
+      exportedLocalNames,
       exportStarSources,
       rootScope,
+      importInsertionPosition,
     };
   }
 
   /**
-   * The parse of a module that values are imported from, cached or read from disk. The parse of
-   * the file is cached while it is pending: the transforms of the modules importing it run
-   * concurrently, so they would otherwise all miss the cache, and each read and parse the file.
+   * The parse of a module that values are imported from, cached or read from disk, unless it has
+   * no file. The parse of the file is cached while it is pending: the transforms of the modules
+   * importing it run concurrently, so they would otherwise all miss the cache, and each read and
+   * parse the file.
    */
   function loadParsedFile(
     context: TransformPluginContext,
     filePath: string,
-  ): MaybePromise<ParsedFileInfo> {
+  ): MaybePromise<ParsedFileInfo | undefined> {
     let parsedInfo = parsedFileInfoCache.get(filePath);
 
     if (parsedInfo === undefined) {
@@ -807,24 +881,39 @@ export function ecij(configuration?: Configuration | null): Plugin {
     return parsedInfo;
   }
 
-  // Reads and parses an imported module. One whose code cannot be read exports nothing.
   async function readParsedFile(
     context: TransformPluginContext,
     filePath: string,
-  ): Promise<ParsedFileInfo> {
-    return parseFile(filePath, (await readModuleCode(context, filePath)) ?? '');
+  ): Promise<ParsedFileInfo | undefined> {
+    let code;
+
+    try {
+      code = await context.fs.readFile(filePath, { encoding: 'utf8' });
+    } catch {
+      // The values of modules without a file, like virtual modules, are unknown. Their code is not
+      // parsed instead, as Vite's dev server does not provide it, and they would only resolve in
+      // builds.
+      return;
+    }
+
+    return parseFile(filePath, code);
   }
 
   /**
    * Extracts CSS from template literals in the source code using AST parsing.
    *
    * Supports interpolations of strings and numbers, both local and imported.
+   *
+   * `moduleId` identifies the transform in `pendingLoads`, while `filePath`, the module ID without
+   * its query, identifies the file that its dependents are updated with, and the parse of the
+   * module when its ID has no query.
    */
   async function extractCssFromCode(
     context: TransformPluginContext,
     code: string,
+    moduleId: string,
     filePath: string,
-    meta: { magicString?: RolldownMagicString; moduleType: string },
+    meta: TransformExtraOptions,
   ): Promise<{
     magicString: RolldownMagicString | null;
     importInsertionPosition: number;
@@ -832,9 +921,16 @@ export function ecij(configuration?: Configuration | null): Plugin {
     stylesheetDependencies: Set<string>;
   }> {
     // Parse the code being transformed, as other plugins may have changed it since it was read
-    // from disk, and share the parse with the transforms that interpolate its values
-    const parsedInfo = parseFile(filePath, code, parseLangOf(meta.moduleType));
-    parsedFileInfoCache.set(filePath, parsedInfo);
+    // from disk, and share the parse with the transforms that interpolate the values of its file,
+    // unless its ID has a query: the code of such a module can differ from that of its file, like
+    // when a plugin loads it, and its own values are unknown. Its class names are hashed from its
+    // ID, query included, so that the inline scripts of an HTML page, which share its file, do not
+    // share class names.
+    const parsedInfo = parseFile(filePath, code, parseLangOf(meta.moduleType), moduleId);
+
+    if (moduleId === filePath) {
+      parsedFileInfoCache.set(filePath, parsedInfo);
+    }
     const { declarations, importInsertionPosition } = parsedInfo;
 
     // Created with the first extraction, so files without any are returned untouched
@@ -848,10 +944,13 @@ export function ecij(configuration?: Configuration | null): Plugin {
     // stays unknown, and its value replaces it once resolved: a cached promise would make a cycle
     // wait for itself. The cache is not shared with other transforms, as values read through
     // imports can change in between.
-    const bindingValues = new Map<Expression | ImportBinding, string | undefined>();
+    const bindingValues = new Map<
+      Expression | ImportBinding | NamespaceImport,
+      StaticValue | undefined
+    >();
 
-    // The modules that interpolated values come from, re-exports included, keyed by importer and
-    // import source, so that each one is resolved, loaded, and parsed once per transform
+    // The modules that interpolated values are imported from, keyed by importer and import
+    // source, so that each one is resolved, loaded, and parsed once per transform
     const importedModules = new Map<string, ReturnType<typeof resolveImportedModule>>();
 
     function loadImportedModule(source: string, importer: string) {
@@ -866,254 +965,151 @@ export function ecij(configuration?: Configuration | null): Plugin {
       return importedModule;
     }
 
-    async function resolveImportedModule(
-      source: string,
-      importer: string,
-    ): Promise<ParsedFileInfo | undefined> {
+    async function resolveImportedModule(source: string, importer: string) {
       // Resolve the import path relative to the importer
       const resolvedId = await context.resolve(source, importer);
-
-      // External modules have no code to read values from. Vite's dev server leaves the flag unset.
+      // External modules are not part of the build, so their exports are only known at runtime
       if (resolvedId == null || resolvedId.external) return;
 
-      // A query variant, like `?raw`, is a module of its own
-      const id = moduleKey(resolvedId.id);
+      const { id } = resolvedId;
 
-      // Record the dependency so that editing the imported file updates the transformed module
-      const file = stripQuery(id);
-      let dependents = dependentsPerFile.get(file);
+      // Record the dependency so that editing the imported module updates the transformed one
+      let dependents = dependentsPerFile.get(id);
 
       if (dependents === undefined) {
         dependents = new Set();
-        dependentsPerFile.set(file, dependents);
+        dependentsPerFile.set(id, dependents);
       }
 
       dependents.add(filePath);
 
-      // Wait for the imported module's transform, which registers the stylesheet imported with
-      // its values. Vite's dev server does not transform modules loaded this way, so there the
-      // stylesheet is only imported once that module has been transformed.
+      // Wait for the imported module's transform, which registers the stylesheet that
+      // `resolveMember` imports. Vite's dev server does not transform modules loaded this way,
+      // so there the stylesheet is only imported once that module has been transformed.
       // Loading a module whose transform waits for this one would never finish, which
       // happens when modules interpolate each other's class names. Its stylesheet is then
-      // not registered yet, but values come from the module's parse either way.
-      if (!isWaitingFor(id, filePath)) {
-        pendingLoads.set(filePath, id);
+      // not registered yet, but values come from the module's parse either way. Transforms are
+      // identified by their module IDs, queries included, like the modules they load, so that a
+      // cycle through a module whose ID has a query is recognized too, like a transform that loads
+      // itself through the `export *` of a module that re-exports it.
+      if (!isWaitingFor(id, moduleId)) {
+        pendingLoads.set(moduleId, id);
 
         try {
           await context.load(resolvedId);
         } finally {
-          pendingLoads.delete(filePath);
+          pendingLoads.delete(moduleId);
         }
       }
 
       return loadParsedFile(context, id);
     }
 
-    // An export resolved to where it comes from: a binding of a module-level scope, or the
-    // namespace of a module. A name that several `export *` provide through different bindings is
-    // ambiguous, so it is not exported at all.
-    type ResolvedExport =
-      | { kind: 'binding'; fileInfo: ParsedFileInfo; localName: string }
-      | { kind: 'namespace'; fileInfo: ParsedFileInfo }
-      | { kind: 'ambiguous' };
-
-    // Resolves the export `name` of a module to where it comes from, following re-exports and
-    // `export *` like ECMAScript's ResolveExport, which `visited` keeps out of re-export cycles
-    async function resolveExport(
-      fileInfo: ParsedFileInfo,
-      name: string,
-      visited: Set<string>,
-    ): Promise<ResolvedExport | undefined> {
-      const key = `${fileInfo.filePath}\0${name}`;
-
-      if (visited.has(key)) {
-        return;
-      }
-
-      visited.add(key);
-
-      const moduleExport = fileInfo.moduleExports.get(name);
-
-      // Explicit exports take precedence over `export *`, even when their value is unknown
-      switch (moduleExport?.kind) {
-        case 'local':
-          return { kind: 'binding', fileInfo, localName: moduleExport.localName };
-
-        case 'reexport':
-        case 'namespace': {
-          const importedFileInfo = await loadImportedModule(moduleExport.source, fileInfo.filePath);
-
-          if (importedFileInfo === undefined) {
-            return;
-          }
-
-          return moduleExport.kind === 'namespace'
-            ? { kind: 'namespace', fileInfo: importedFileInfo }
-            : resolveExport(importedFileInfo, moduleExport.imported, visited);
-        }
-      }
-
-      // `export *` does not provide the default export
-      if (name === 'default') {
-        return;
-      }
-
-      // The bindings that the `export *` provide the name through, keyed by module and name
-      const candidates = new Map<string, ResolvedExport>();
-
-      for (const source of fileInfo.exportStarSources) {
-        const importedFileInfo = await loadImportedModule(source, fileInfo.filePath);
-
-        if (importedFileInfo === undefined) continue;
-
-        const candidate = await resolveExport(importedFileInfo, name, visited);
-
-        if (candidate === undefined) continue;
-
-        // A name that is ambiguous in a source is ambiguous here too
-        if (candidate.kind === 'ambiguous') {
-          return candidate;
-        }
-
-        candidates.set(
-          `${candidate.fileInfo.filePath}\0${candidate.kind === 'binding' ? candidate.localName : ''}`,
-          candidate,
-        );
-      }
-
-      return candidates.size > 1 ? { kind: 'ambiguous' } : candidates.values().next().value;
-    }
-
-    // The export that an import refers to: the namespace of the imported module for a namespace
-    // import, which a named import can be too, through `export * as ns from 'mod'`
-    async function resolveImportedExport(
-      binding: ImportBinding | NamespaceImport,
-      fileInfo: ParsedFileInfo,
-    ): Promise<ResolvedExport | undefined> {
-      const importedFileInfo = await loadImportedModule(binding.source, fileInfo.filePath);
-
-      if (importedFileInfo === undefined) {
-        return;
-      }
-
-      return binding.type === 'NamespaceImport'
-        ? { kind: 'namespace', fileInfo: importedFileInfo }
-        : resolveExport(importedFileInfo, binding.imported, new Set());
-    }
-
-    // Resolves the value of an export, whose module's stylesheet is imported first, as its class
-    // names may be part of the value
-    async function resolveExportValue(
-      resolvedExport: ResolvedExport | undefined,
-    ): Promise<string | undefined> {
-      if (resolvedExport?.kind !== 'binding') {
-        return;
-      }
-
-      const { fileInfo, localName } = resolvedExport;
-      const value = await resolveBinding(localName, fileInfo.rootScope, fileInfo);
-
-      if (value !== undefined && fileInfo.filePath !== filePath) {
-        const stylesheetImport = stylesheetImportPerFile.get(fileInfo.filePath);
-
-        if (stylesheetImport !== undefined) {
-          stylesheetDependencies.add(stylesheetImport);
-        }
-      }
-
-      return value;
-    }
-
     // Statically evaluates an expression of a file, like an interpolation or the initializer of a
-    // `const`, to its string value: a string or number literal, including signed numbers (`-5`,
-    // `+5`), or an identifier bound to such a value or to a class name, in the file or imported,
-    // including the members of imported module namespaces (`ns.x`). Parentheses and TypeScript
-    // type assertions are ignored. The value is only returned as a promise when an import has to
-    // be loaded first.
+    // `const`, to its value: a string, number, or big integer literal, a template literal of such
+    // values, an identifier bound to any of these values, to a class name, or to the namespace of
+    // a module, in the file or imported, a member of such a namespace (`ns.x`), any of these
+    // numbers, signed (`-5`, `-gap`, `+ns.x`), or any of these expressions wrapped in parentheses
+    // or type assertions (`(gap as number)!`). The value is only returned as a promise when it is
+    // read through an import or a member.
     function resolveValue(
       expression: Expression,
       scope: Scope,
       fileInfo: ParsedFileInfo,
-    ): MaybePromise<string | undefined> {
-      expression = unwrapExpression(expression);
+    ): MaybePromise<StaticValue | undefined> {
+      if (isTransparent(expression)) {
+        return resolveValue(expression.expression, scope, fileInfo);
+      }
 
       if (expression.type === 'Literal') {
-        if (typeof expression.value === 'string' || typeof expression.value === 'number') {
-          return String(expression.value);
+        const { value } = expression;
+
+        // Booleans and `null` are not resolved: JS interpolates them as their names, while
+        // CSS-in-JS libraries like Emotion and styled-components drop `false` and `null`
+        if (typeof value === 'string' || typeof value === 'number' || typeof value === 'bigint') {
+          return value;
         }
         return;
+      }
+
+      if (expression.type === 'TemplateLiteral') {
+        return resolveTemplateLiteral(expression, scope, fileInfo, []);
       }
 
       if (expression.type === 'UnaryExpression') {
-        const argument = unwrapExpression(expression.argument);
+        const { operator } = expression;
+        if (!isSign(operator)) return;
 
-        if (
-          (expression.operator === '-' || expression.operator === '+') &&
-          argument.type === 'Literal' &&
-          typeof argument.value === 'number'
-        ) {
-          return String(expression.operator === '-' ? -argument.value : argument.value);
-        }
-        return;
+        const value = resolveValue(expression.argument, scope, fileInfo);
+
+        return value instanceof Promise
+          ? value.then((resolvedValue) => signedValueOf(operator, resolvedValue))
+          : signedValueOf(operator, value);
       }
 
-      const path = flattenMemberExpression(expression);
+      if (expression.type === 'MemberExpression') {
+        const name = staticMemberNameOf(expression);
+        if (name === undefined) return;
 
-      if (path === undefined) {
+        return resolveMember(resolveValue(expression.object, scope, fileInfo), name);
+      }
+
+      if (expression.type !== 'Identifier') {
         return;
       }
 
       // Walk up the scope chain to find the identifier, imports included
-      const bindingScope = findBindingScope(path.name, scope);
+      const bindingScope = findBindingScope(expression.name, scope);
 
       if (bindingScope === undefined) {
         return;
       }
 
-      if (path.members.length === 0) {
-        return resolveBinding(path.name, bindingScope, fileInfo);
-      }
-
-      return resolveMembers(bindingScope.identifiers.get(path.name), path.members, fileInfo);
+      return resolveBinding(expression.name, bindingScope, fileInfo);
     }
 
-    // Resolves the members of an imported module namespace, like `ns.inner.x`, each an export of
-    // the namespace before it
-    async function resolveMembers(
-      binding: Expression | ImportBinding | NamespaceImport | undefined,
-      members: readonly string[],
+    // Resolves the interpolations of a template literal that follow its resolved `values`, one at a
+    // time: a binding is cached as unknown while it resolves, so an interpolation resolved while
+    // another one is pending would take a binding they share as unknown, like in a cycle. It also
+    // keeps each transform waiting for one module at most, as `pendingLoads` expects.
+    function resolveTemplateLiteral(
+      expression: TemplateLiteral,
+      scope: Scope,
       fileInfo: ParsedFileInfo,
-    ): Promise<string | undefined> {
-      // Only the namespaces of imported modules have members to resolve
-      if (binding?.type !== 'ImportBinding' && binding?.type !== 'NamespaceImport') {
-        return;
-      }
+      values: Array<StaticValue | undefined>,
+    ): MaybePromise<string | undefined> {
+      const { quasis, expressions } = expression;
 
-      let resolvedExport = await resolveImportedExport(binding, fileInfo);
+      while (values.length < expressions.length) {
+        const value = resolveValue(expressions[values.length]!, scope, fileInfo);
 
-      for (const member of members) {
-        if (resolvedExport?.kind !== 'namespace') {
-          return;
+        if (value instanceof Promise) {
+          return value.then((resolvedValue) => {
+            values.push(resolvedValue);
+            return resolveTemplateLiteral(expression, scope, fileInfo, values);
+          });
         }
 
-        resolvedExport = await resolveExport(resolvedExport.fileInfo, member, new Set());
+        values.push(value);
       }
 
-      return resolveExportValue(resolvedExport);
+      return templateValueOf(quasis, values);
     }
 
     // Resolves the binding `name` declared in `scope`: a `const` takes the class name of its css``
-    // template or the value of its initializer, and an import the value that its module exports.
-    // Other bindings have unknown values (like function params), which stops the lookup and
-    // signals "can't resolve", like a module namespace, which is not a string.
+    // template or the value of its initializer, a namespace import the namespace of its module,
+    // and another import the value that its module exports. Other bindings have unknown values
+    // (like function params), which stops the lookup and signals "can't resolve". It is not
+    // async, as returning every binding as a promise measurably slows down builds with many named
+    // imports.
     function resolveBinding(
       name: string,
       scope: Scope,
       fileInfo: ParsedFileInfo,
-    ): MaybePromise<string | undefined> {
+    ): MaybePromise<StaticValue | undefined> {
       const binding = scope.identifiers.get(name);
 
-      if (binding === undefined || binding.type === 'NamespaceImport') {
+      if (binding === undefined) {
         return;
       }
 
@@ -1130,8 +1126,10 @@ export function ecij(configuration?: Configuration | null): Plugin {
 
       const value =
         binding.type === 'ImportBinding'
-          ? resolveImport(binding, fileInfo)
-          : resolveValue(binding, scope, fileInfo);
+          ? resolveMember(loadImportedModule(binding.source, fileInfo.filePath), binding.imported)
+          : binding.type === 'NamespaceImport'
+            ? loadImportedModule(binding.source, fileInfo.filePath)
+            : resolveValue(binding, scope, fileInfo);
 
       if (value instanceof Promise) {
         return value.then((resolvedValue) => {
@@ -1144,13 +1142,107 @@ export function ecij(configuration?: Configuration | null): Plugin {
       return value;
     }
 
-    // Resolves an import of a file to the value of the binding that its module exports by that
-    // name, following re-exports
-    async function resolveImport(
-      binding: ImportBinding,
+    // Resolves the member `name` of a value, which only the namespaces of modules have: the value
+    // of the binding that the module exports by that name, which can itself be an import, or that
+    // the modules of its `export *` export. It is async, as returning members without a promise
+    // once their namespace is resolved is not measurably faster.
+    async function resolveMember(
+      object: MaybePromise<StaticValue | undefined>,
+      name: string,
+    ): Promise<StaticValue | undefined> {
+      const namespace = await object;
+      if (typeof namespace !== 'object') return;
+
+      let fileInfo = namespace;
+      let localName = namespace.exportedLocalNames.get(name);
+
+      // Look for the names that the module does not export itself in the modules of its `export *`.
+      // The others are resolved through the module's bindings, which is faster.
+      if (localName === undefined) {
+        const resolvedExport = await resolveExport(namespace, name, new Set());
+        if (resolvedExport == null) return;
+
+        // A namespace has no local name
+        if (resolvedExport.localName === undefined) return resolvedExport.fileInfo;
+
+        fileInfo = resolvedExport.fileInfo;
+        localName = resolvedExport.localName;
+      }
+
+      const value = await resolveBinding(localName, fileInfo.rootScope, fileInfo);
+
+      // Import the stylesheet of the module that declares the binding ahead of this module's own
+      // when the value is a string, as it may be one of its class names
+      if (typeof value === 'string') {
+        const stylesheetImport = stylesheetImportPerFile.get(fileInfo.filePath);
+
+        if (stylesheetImport !== undefined) {
+          stylesheetDependencies.add(stylesheetImport);
+        }
+      }
+
+      return value;
+    }
+
+    // Resolves the export `name` of a module to the binding it leads to, like the spec's
+    // ResolveExport: `null` if the module does not export that name, or `undefined` if the binding
+    // cannot be known, as a module cannot be loaded, or is ambiguous, as the modules of
+    // `export *` export different bindings by that name. Like Rolldown, a namespace is one binding
+    // however it is re-exported. The names already followed are skipped, which ends cycles.
+    async function resolveExport(
       fileInfo: ParsedFileInfo,
-    ): Promise<string | undefined> {
-      return resolveExportValue(await resolveImportedExport(binding, fileInfo));
+      name: string,
+      resolveSet: Set<string>,
+    ): Promise<ResolvedExport | null | undefined> {
+      const key = `${fileInfo.filePath}\0${name}`;
+      if (resolveSet.has(key)) return null;
+      resolveSet.add(key);
+
+      const localName = fileInfo.exportedLocalNames.get(name);
+
+      if (localName !== undefined) {
+        const binding = fileInfo.rootScope.identifiers.get(localName);
+
+        if (binding?.type !== 'ImportBinding' && binding?.type !== 'NamespaceImport') {
+          return { fileInfo, localName };
+        }
+
+        const importedModule = await loadImportedModule(binding.source, fileInfo.filePath);
+        if (importedModule === undefined) return;
+
+        return binding.type === 'ImportBinding'
+          ? resolveExport(importedModule, binding.imported, resolveSet)
+          : { fileInfo: importedModule, localName: undefined };
+      }
+
+      // `export *` does not export `default`
+      if (name === 'default') return null;
+
+      let resolvedExport: ResolvedExport | null = null;
+
+      for (const source of fileInfo.exportStarSources) {
+        const starModule = await loadImportedModule(source, fileInfo.filePath);
+        // Like bundlers, leave the names that only modules outside the build may export to runtime
+        if (starModule === undefined) continue;
+
+        const starExport = await resolveExport(starModule, name, resolveSet);
+        if (starExport === null) continue;
+
+        // Stop at a binding that is unknown or differs from another module's. Bindings are compared
+        // by module ID, as the cached parse of a module can be replaced while the search awaits.
+        if (
+          starExport === undefined ||
+          (resolvedExport !== null &&
+            (starExport.fileInfo.filePath !== resolvedExport.fileInfo.filePath ||
+              starExport.localName !== resolvedExport.localName))
+        ) {
+          return;
+        }
+
+        resolvedExport = starExport;
+      }
+
+      return resolvedExport;
     }
 
     // Build the CSS of each template, resolving its interpolations
@@ -1168,10 +1260,19 @@ export function ecij(configuration?: Configuration | null): Plugin {
 
           const resolvedValue = await resolveValue(expression, scope, parsedInfo);
 
-          if (resolvedValue === undefined) {
-            const path = flattenMemberExpression(expression);
+          if (!isInterpolable(resolvedValue)) {
+            const name = referenceNameOf(expression);
 
-            if (path === undefined) {
+            if (name !== undefined) {
+              // Cannot resolve — skip this entire css`` block
+              context.warn(
+                {
+                  pluginCode: 'UNRESOLVED_INTERPOLATION',
+                  message: `skipped CSS extraction — could not resolve "${name}" to a static string or number`,
+                },
+                expression.start,
+              );
+            } else {
               // Complex expression — skip this entire css`` block
               context.warn(
                 {
@@ -1181,22 +1282,13 @@ export function ecij(configuration?: Configuration | null): Plugin {
                 },
                 expression.start,
               );
-            } else {
-              // Cannot resolve — skip this entire css`` block
-              context.warn(
-                {
-                  pluginCode: 'UNRESOLVED_INTERPOLATION',
-                  message: `skipped CSS extraction — could not resolve "${[path.name, ...path.members].join('.')}" to a static string or number`,
-                },
-                expression.start,
-              );
             }
 
             allResolved = false;
             break;
           }
 
-          templateCss += resolvedValue;
+          templateCss += String(resolvedValue);
         }
       }
 
@@ -1209,16 +1301,10 @@ export function ecij(configuration?: Configuration | null): Plugin {
       // so an accurate sourcemap can be generated for the edits
       magicString ??= meta.magicString ?? new RolldownMagicString(code);
 
-      // Emit each class name as an IIFE instead of a literal to prevent issues with tree-shaking
-      // (see inlineConst tests): `optimization.inlineConst` inlines string and template literal
-      // constants, and once all used exports of a `sideEffects: false` module are inlined, the
-      // module is dropped along with its stylesheet import. Rolldown does not evaluate calls as
-      // constants, yet still treats the IIFE as side-effect-free, and minifiers fold it back to a
-      // plain string. Do not annotate it with `@__PURE__`: terser does not inline annotated IIFEs.
-      // Related upstream issues (Vite's own CSS Modules lose their CSS the same way):
-      // https://github.com/vitejs/vite/issues/22344
-      // https://github.com/rolldown/rolldown/issues/8100
-      magicString.overwrite(node.start, node.end, `(() => ${JSON.stringify(className)})()`);
+      // `optimization.inlineConst` inlines the class name into the modules that import it, which
+      // can leave a `sideEffects: false` module without a used export. Rolldown 1.5 still keeps
+      // its stylesheet import then, older versions drop it (see the inlineConst tests).
+      magicString.overwrite(node.start, node.end, JSON.stringify(className));
 
       templateCss = templateCss.trim();
 
@@ -1252,17 +1338,11 @@ export function ecij(configuration?: Configuration | null): Plugin {
     },
 
     watchChange(id) {
-      // The dev server keeps the caches until it closes. Forget the parse of the edited module and
-      // of its query variants, and the stylesheets that change with it: its own, and those of the
-      // modules that interpolate its values. Keep their CSS, as cached transforms may still import
-      // it.
-      for (const moduleId of parsedFileInfoCache.keys()) {
-        if (stripQuery(moduleId) === id) parsedFileInfoCache.delete(moduleId);
-      }
-
-      for (const moduleId of stylesheetImportPerFile.keys()) {
-        if (stripQuery(moduleId) === id) stylesheetImportPerFile.delete(moduleId);
-      }
+      // The dev server keeps the caches until it closes. Forget the parse of the edited module
+      // and the stylesheets that change with it: its own, and those of the modules that
+      // interpolate its values. Keep their CSS, as cached transforms may still import it.
+      parsedFileInfoCache.delete(id);
+      stylesheetImportPerFile.delete(id);
 
       for (const dependentId of dependentsPerFile.get(id) ?? []) {
         stylesheetImportPerFile.delete(dependentId);
@@ -1282,11 +1362,10 @@ export function ecij(configuration?: Configuration | null): Plugin {
       // as they import its stylesheet and their CSS may change, and the modules that interpolate
       // their class names, as they import their stylesheets.
       const updatedModules = new Set(modules);
-      const { moduleGraph } = this.environment;
 
       for (const dependentId of dependents) {
-        for (const id of [dependentId, ...(dependentsPerFile.get(stripQuery(dependentId)) ?? [])]) {
-          for (const moduleNode of moduleGraph.getModulesByFile(stripQuery(id)) ?? []) {
+        for (const id of [dependentId, ...(dependentsPerFile.get(dependentId) ?? [])]) {
+          for (const moduleNode of this.environment.moduleGraph.getModulesByFile(id) ?? []) {
             updatedModules.add(moduleNode);
           }
         }
@@ -1301,7 +1380,7 @@ export function ecij(configuration?: Configuration | null): Plugin {
       // while their CSS can depend on the values they import. Keep the modules that `transform`
       // handles out of it, like its `code` filter.
       defineCacheKeyGenerator(({ sourceCode }) =>
-        sourceCode.includes('ecij') ? false : undefined,
+        ECIJ_IMPORT_REGEX.test(sourceCode) ? false : undefined,
       );
     },
 
@@ -1328,17 +1407,17 @@ export function ecij(configuration?: Configuration | null): Plugin {
           include: makeIdFiltersToMatchWithQuery(include),
           exclude: makeIdFiltersToMatchWithQuery(exclude),
         },
-        // Skip files that do not reference 'ecij' before the handler is called
-        code: 'ecij',
+        // Skip files that do not import from 'ecij' before the handler is called
+        code: ECIJ_IMPORT_REGEX,
       },
       async handler(code, id, meta) {
-        // The module's identity: a query variant, like an inline script of an HTML page, is a
-        // module of its own, with its own parse, class names, and stylesheet
-        const moduleId = moduleKey(id);
+        // Remove query parameters from the ID
+        const queryIndex = id.indexOf('?');
+        const cleanId = queryIndex === -1 ? id : id.slice(0, queryIndex);
 
         // Extract CSS from the code
         const { magicString, importInsertionPosition, cssContent, stylesheetDependencies } =
-          await extractCssFromCode(this, code, moduleId, meta);
+          await extractCssFromCode(this, code, id, cleanId, meta);
 
         if (magicString === null) {
           return null;
@@ -1351,18 +1430,18 @@ export function ecij(configuration?: Configuration | null): Plugin {
           // Use the original file path with a .css extension
           // For example, /src/components/Button.tsx -> /src/components/Button.tsx.hash.css
           const hash = hashText(cssContent);
-          const cssModuleId = `${stripQuery(moduleId)}.${hash}.css`;
+          const cssModuleId = `${cleanId}.${hash}.css`;
 
           // Store the CSS extractions for this file
           extractedCssPerFile.set(cssModuleId, cssContent);
-          stylesheetImportPerFile.set(moduleId, cssModuleId);
+          stylesheetImportPerFile.set(id, cssModuleId);
 
           let importStatements = '';
 
           // Import the stylesheets of the modules whose class names were interpolated into
-          // the CSS above, ahead of this module's own. These statements are injected at the
-          // top of the file, so leaving them out would emit this module's CSS before the CSS
-          // it references, inverting the cascade.
+          // the CSS above, ahead of this module's own. These statements are inserted above the
+          // module's code, so leaving them out would emit this module's CSS before the CSS it
+          // references, inverting the cascade.
           for (const id of stylesheetDependencies) {
             importStatements += `import ${JSON.stringify(id)};\n`;
           }
@@ -1376,8 +1455,8 @@ export function ecij(configuration?: Configuration | null): Plugin {
           magicString.appendLeft(importInsertionPosition, importStatements);
         }
 
-        // Rolldown provides a magic string and generates the sourcemap natively. Vite does not
-        // forward it to plugins, in build or dev, so every Vite user goes through the fallback.
+        // Rolldown provides a magic string and generates the sourcemap natively. Vite only forwards
+        // it in builds, so its dev server goes through the fallback.
         if (meta.magicString) {
           return { code: meta.magicString };
         }

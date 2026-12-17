@@ -2,13 +2,26 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <title>ecij inline script</title>
+    <title>ecij inline scripts</title>
+    <!-- Vite serves each inline script as a module of its own, like index.html?html-proxy&index=0.js -->
     <script type="module">
       import { css } from 'ecij';
 
-      document.body.className = css`
+      const className = css`
         color: red;
       `;
+
+      document.body.classList.add(className);
+    </script>
+    <script type="module">
+      import { css } from 'ecij';
+
+      // Same file, same index, and same name as the template above, but its own class name
+      const className = css`
+        color: blue;
+      `;
+
+      document.body.classList.add(className);
     </script>
   </head>
   <body></body>
