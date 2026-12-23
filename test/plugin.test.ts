@@ -105,7 +105,8 @@ async function bundleWithRolldown(
   outputOptions?: OutputOptions,
 ) {
   const logs: RolldownLog[] = [];
-  const stylesheets: string[] = [];
+  // Modules are transformed concurrently, so key the stylesheets by module ID to put them in order
+  const cssPerModule = new Map<string, string>();
 
   const bundle = await rolldown({
     ...options,
@@ -117,8 +118,8 @@ async function bundleWithRolldown(
         name: 'stylesheets-as-side-effects',
         transform: {
           filter: { id: /\.css$/ },
-          handler(code) {
-            stylesheets.push(code);
+          handler(code, id) {
+            cssPerModule.set(id, code);
             return { code: '', moduleType: 'js', moduleSideEffects: 'no-treeshake' };
           },
         },
@@ -129,8 +130,12 @@ async function bundleWithRolldown(
     },
   });
   const { output } = await bundle.generate(outputOptions);
+  const chunk = output[0];
+  const stylesheets = chunk.moduleIds
+    .map((id) => cssPerModule.get(id))
+    .filter((css) => css !== undefined);
 
-  return { chunk: output[0], stylesheets, logs };
+  return { chunk, stylesheets, logs };
 }
 
 // Helper to create a Vite dev server with the ecij plugin, which closes when disposed
