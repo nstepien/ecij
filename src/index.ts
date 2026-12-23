@@ -123,6 +123,13 @@ interface ParsedFileInfo {
   readonly rootScope: Scope;
   /** Where the stylesheet imports go: after the directive prologue. */
   readonly importInsertionPosition: number;
+  /** The syntax error that kept the file from being parsed, which leaves its program empty. */
+  readonly syntaxError: SyntaxErrorInfo | undefined;
+}
+
+interface SyntaxErrorInfo {
+  message: string;
+  position: number | undefined;
 }
 
 /**
@@ -148,11 +155,13 @@ type TransparentExpression =
   | TSSatisfiesExpression
   | TSTypeAssertion;
 
-// Languages the parser can be told to parse a module as, see `meta.moduleType`
-type ParseLang = 'js' | 'jsx' | 'ts' | 'tsx';
+// Languages the parser can be told to parse a module as
+type ParseLang = 'jsx' | 'ts' | 'tsx';
 
 // Allow .js, .cjs, .mjs, .ts, .cts, .mts, .jsx, and .tsx files
 const JS_TS_FILE_REGEX = /\.[cm]?[jt]sx?$/;
+
+const JS_FILE_REGEX = /\.[cm]?js$/;
 
 // Disallow /node_modules/ and .d.ts files
 const NODE_MODULES_REGEX = /\/node_modules\//;
@@ -168,7 +177,14 @@ const STYLESHEET_ID_REGEX = /\.[0-9a-f]{8}\.css$/;
 // The local name of the value of `export default`, as the spec names it, which no identifier can be
 const DEFAULT_EXPORT_LOCAL_NAME = '*default*';
 
-const PARSE_LANGS: ReadonlySet<string> = new Set<ParseLang>(['js', 'jsx', 'ts', 'tsx']);
+// The languages of the module types that the parser can parse. JS is parsed as JSX, a superset of it:
+// Vite reports the modules whose JSX it preserves as JS, and .js files can hold JSX.
+const PARSE_LANGS: ReadonlyMap<string | undefined, ParseLang> = new Map([
+  ['js', 'jsx'],
+  ['jsx', 'jsx'],
+  ['ts', 'ts'],
+  ['tsx', 'tsx'],
+]);
 
 const TRANSPARENT_EXPRESSION_TYPES: ReadonlySet<string> = new Set<TransparentExpression['type']>([
   'ParenthesizedExpression',
@@ -185,10 +201,10 @@ function hashText(text: string): string {
   return hash('md5', text).slice(0, 8);
 }
 
-// The language a module was assigned, if the parser can parse it as such. Otherwise the parser
-// infers it from the file name.
-function parseLangOf(moduleType: string): ParseLang | undefined {
-  return PARSE_LANGS.has(moduleType) ? (moduleType as ParseLang) : undefined;
+// The language to parse a module as: the one it was assigned, if the parser can parse it as such, or
+// the one of its file name, which the parser infers, except for JS
+function parseLangOf(filePath: string, moduleType?: string): ParseLang | undefined {
+  return PARSE_LANGS.get(moduleType) ?? (JS_FILE_REGEX.test(filePath) ? 'jsx' : undefined);
 }
 
 // The name of an imported or exported binding, which can be a string: `export { a as "b" }`
@@ -671,9 +687,12 @@ export function ecij(configuration?: Configuration | null): Plugin {
   /**
    * Parses the code of a file and extracts all relevant information in a single pass.
    */
-  function parseFile(filePath: string, code: string, lang?: ParseLang): ParsedFileInfo {
-    // Parse the code as the language the module was assigned, like JSX in a .js file
-    const { program } = parseSync(filePath, code, lang === undefined ? undefined : { lang });
+  function parseFile(filePath: string, code: string, moduleType?: string): ParsedFileInfo {
+    const lang = parseLangOf(filePath, moduleType);
+    const parseResult = parseSync(filePath, code, lang === undefined ? undefined : { lang });
+    const { program } = parseResult;
+    // The parser recovers from some errors, and leaves the program empty for the others
+    const error = program.body.length === 0 ? parseResult.errors[0] : undefined;
     // Scope tracking: root scope for imports and module-level declarations
     const rootScope: Scope = { identifiers: new Map(), parent: null, isFunctionScope: true };
     const exportedLocalNames = new Map<string, string>();
@@ -861,6 +880,7 @@ export function ecij(configuration?: Configuration | null): Plugin {
       exportStarSources,
       rootScope,
       importInsertionPosition,
+      syntaxError: error && { message: error.message, position: error.labels[0]?.start },
     };
   }
 
@@ -927,12 +947,23 @@ export function ecij(configuration?: Configuration | null): Plugin {
     // from disk, and share the parse with the transforms that interpolate the values of its file,
     // unless its ID has a query: the code of such a module can differ from that of its file, like
     // when a plugin loads it, and its own values are unknown.
-    const parsedInfo = parseFile(filePath, code, parseLangOf(meta.moduleType));
+    const parsedInfo = parseFile(filePath, code, meta.moduleType);
 
     if (moduleId === filePath) {
       parsedFileInfoCache.set(filePath, parsedInfo);
     }
-    const { declarations, importInsertionPosition } = parsedInfo;
+    const { declarations, importInsertionPosition, syntaxError } = parsedInfo;
+
+    // The bundler reports the error too, unless a later plugin compiles the syntax
+    if (syntaxError !== undefined) {
+      context.warn(
+        {
+          pluginCode: 'SYNTAX_ERROR',
+          message: `skipped CSS extraction — could not parse the module: ${syntaxError.message}`,
+        },
+        syntaxError.position,
+      );
+    }
 
     // Created with the first extraction, so files without any are returned untouched
     let magicString: RolldownMagicString | null = null;

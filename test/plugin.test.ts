@@ -10,6 +10,7 @@ import {
   type InputOptions,
   type OutputAsset,
   type OutputOptions,
+  type Plugin as RolldownPlugin,
   type RolldownLog,
 } from 'rolldown';
 import {
@@ -137,6 +138,18 @@ async function bundleWithRolldown(
     .filter((css) => css !== undefined);
 
   return { chunk, stylesheets, logs };
+}
+
+// Plugin that assigns a module type to the test fixtures before or after ecij transforms them
+function assignModuleType(order: 'pre' | 'post', moduleType: string): RolldownPlugin {
+  return {
+    name: `assign-module-type-${order}`,
+    transform: {
+      order,
+      filter: { id: /[\\/]fixtures[\\/].+\.[jt]s$/ },
+      handler: (code) => ({ code, moduleType }),
+    },
+  };
 }
 
 // Helper to create a Vite dev server with the ecij plugin, which closes when disposed
@@ -389,15 +402,21 @@ test('support plain Rolldown builds', async () => {
   `);
 });
 
-test('parse modules as the language Rolldown assigned them', async () => {
-  const { chunk, stylesheets, logs } = await bundleWithRolldown('./test/fixtures/jsx.input.js', {
-    // The fixture is a .js file with JSX, which only parses as the module type it is assigned
-    moduleTypes: { '.js': 'jsx' },
-    transform: { jsx: 'react' },
-  });
+test.for(['jsx', 'js'])(
+  'extract CSS from .js files with JSX assigned the %s type',
+  async (type) => {
+    const { chunk, stylesheets, logs } = await bundleWithRolldown('./test/fixtures/jsx.input.js', {
+      moduleTypes: { '.js': 'jsx' },
+      transform: { jsx: 'react' },
+      plugins: [
+        // Vite assigns the `js` type to the modules whose JSX it preserves for a later plugin to compile
+        assignModuleType('pre', type),
+        assignModuleType('post', 'jsx'),
+      ],
+    });
 
-  expect(logs).toMatchInlineSnapshot(`[]`);
-  expect(chunk.code).toMatchInlineSnapshot(`
+    expect(logs).toMatchInlineSnapshot(`[]`);
+    expect(chunk.code).toMatchInlineSnapshot(`
     "// test/fixtures/jsx.input.js
     const buttonClass = "css-0327dad9";
     function Button() {
@@ -406,13 +425,68 @@ test('parse modules as the language Rolldown assigned them', async () => {
     export { Button, buttonClass };
     "
   `);
-  expect(stylesheets).toMatchInlineSnapshot(`
+    expect(stylesheets).toMatchInlineSnapshot(`
     [
       ".css-0327dad9 {
       color: red;
+      min-height: 16px;
     }",
     ]
   `);
+  },
+);
+
+test('warn about modules that cannot be parsed', async () => {
+  const { stylesheets, logs } = await bundleWithRolldown('./test/fixtures/cycle-a.ts', {
+    // Type annotations do not parse as JS
+    plugins: [assignModuleType('pre', 'js'), assignModuleType('post', 'ts')],
+  });
+
+  expect(logs).toMatchInlineSnapshot(`
+    [
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "3: import { bClass } from './cycle-b';
+    4: 
+    5: export const aClass: string = css\`
+                    ^
+    6:   .\${bClass} {
+    7:     color: red;",
+        "hook": "transform",
+        "id": "test/fixtures/cycle-a.ts",
+        "loc": {
+          "column": 13,
+          "file": "test/fixtures/cycle-a.ts",
+          "line": 5,
+        },
+        "message": "skipped CSS extraction — could not parse the module: Missing initializer in const declaration",
+        "plugin": "ecij",
+        "pluginCode": "SYNTAX_ERROR",
+        "pos": 79,
+      },
+      {
+        "code": "PLUGIN_WARNING",
+        "frame": "3: import { aClass } from './cycle-a';
+    4: 
+    5: export const bClass: string = css\`
+                    ^
+    6:   .\${aClass} {
+    7:     color: blue;",
+        "hook": "transform",
+        "id": "test/fixtures/cycle-b.ts",
+        "loc": {
+          "column": 13,
+          "file": "test/fixtures/cycle-b.ts",
+          "line": 5,
+        },
+        "message": "skipped CSS extraction — could not parse the module: Missing initializer in const declaration",
+        "plugin": "ecij",
+        "pluginCode": "SYNTAX_ERROR",
+        "pos": 79,
+      },
+    ]
+  `);
+  expect(stylesheets).toMatchInlineSnapshot(`[]`);
 });
 
 test.for([

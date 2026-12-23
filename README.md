@@ -171,6 +171,8 @@ Imports are followed through the modules that export them again, including barre
 
 Any other interpolation, like a call, a ternary, an object property, a boolean, an identifier that does not resolve, or a signed value that is not a number, causes the whole ` css`` ` block to be skipped with a warning (`COMPLEX_INTERPOLATION` or `UNRESOLVED_INTERPOLATION`). The runtime `css` call is left in place, so the mistake fails loudly instead of silently shipping broken styles. Its class name still resolves in the blocks that interpolate it, so only the block that failed is skipped.
 
+The same goes for all the blocks of a module that ecij cannot parse (`SYNTAX_ERROR`), like one with a syntax that a later plugin compiles.
+
 The `css` tag must be a named import from `'ecij'`, which may be aliased, like `import { css as styled } from 'ecij'`. A local binding of the same name shadows it, so its templates are left alone.
 
 ## Development
