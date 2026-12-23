@@ -6,8 +6,10 @@ updates:
     directory: '/'
     schedule:
       interval: 'weekly'
-    # Skip the default 3-day cooldown for peer dependencies to catch compatibility issues early
+    # Skip the cooldown for peer dependencies to catch compatibility issues early
     cooldown:
+      # Dependabot drops its default of 3 days when other cooldown options are set
+      default-days: 3
       exclude:
         - 'rolldown'
         - 'vite'
