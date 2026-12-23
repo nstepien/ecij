@@ -981,11 +981,20 @@ test('resolve values wrapped in parentheses or type assertions', async () => {
     const wrappedUnresolvedClass = css\`
       color: \${unknownValue};
     \`;
-    export { wrappedClass, wrappedUnresolvedClass };
+    const assertedClass = "css-b9d9b34b";
+    const assertedClassesClass = "css-c0335f78";
+    export { assertedClass, assertedClassesClass, wrappedClass, wrappedUnresolvedClass };
     "
   `);
   expect(stylesheets).toMatchInlineSnapshot(`
     [
+      ".css-65e0d3a3 {
+      width: 1em;
+    }
+
+    .css-95d6768e {
+      height: 1em;
+    }",
       ".css-03798772 {
       margin: 4px 4px 4px;
       padding: -4px;
@@ -993,6 +1002,16 @@ test('resolve values wrapped in parentheses or type assertions', async () => {
       width: 10px;
       border: 4px solid teal;
       font-size: 16px;
+    }
+
+    .css-b9d9b34b {
+      color: red;
+    }
+
+    .css-c0335f78 {
+      &.css-b9d9b34b .css-65e0d3a3, .css-95d6768e {
+        color: blue;
+      }
     }",
     ]
   `);
@@ -1000,22 +1019,22 @@ test('resolve values wrapped in parentheses or type assertions', async () => {
     [
       {
         "code": "PLUGIN_WARNING",
-        "frame": "19: // The warning names the wrapped reference → NOT extracted
-    20: export const wrappedUnresolvedClass = css\`
-    21:   color: \${(unknownValue as string)!};
+        "frame": "20: // The warning names the wrapped reference → NOT extracted
+    21: export const wrappedUnresolvedClass = css\`
+    22:   color: \${(unknownValue as string)!};
                    ^
-    22: \`;",
+    23: \`;",
         "hook": "transform",
         "id": "test/fixtures/wrapped-interpolation.input.ts",
         "loc": {
           "column": 11,
           "file": "test/fixtures/wrapped-interpolation.input.ts",
-          "line": 21,
+          "line": 22,
         },
         "message": "skipped CSS extraction — could not resolve "unknownValue" to a static string or number",
         "plugin": "ecij",
         "pluginCode": "UNRESOLVED_INTERPOLATION",
-        "pos": 674,
+        "pos": 731,
       },
     ]
   `);

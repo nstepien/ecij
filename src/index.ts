@@ -225,6 +225,11 @@ function isTransparent(expression: Expression): expression is TransparentExpress
   return TRANSPARENT_EXPRESSION_TYPES.has(expression.type);
 }
 
+// The expression inside of parentheses and type assertions, which have its value
+function unwrap(expression: Expression): Expression {
+  return isTransparent(expression) ? unwrap(expression.expression) : expression;
+}
+
 // Whether a value can be interpolated, which namespaces cannot
 function isInterpolable(value: StaticValue | undefined): value is string | number | bigint {
   return value !== undefined && typeof value !== 'object';
@@ -553,16 +558,18 @@ const SCOPE_VISITOR = new Visitor({
     }
 
     const localName = node.id.name;
+    // Unwrapped, so that a binding of a wrapped template takes its class name
+    const init = node.init === null ? undefined : unwrap(node.init);
     // Only a `const` has a static value: a `let`/`var` may be reassigned,
     // and a `var` is `undefined` until its declaration has run.
     const isConst = variableDeclarationKinds.at(-1) === 'const';
 
     // Record the initializer of a `const`, resolved on demand, or an unknown
     // value: either way, the binding shadows outer variables
-    targetScope.identifiers.set(localName, isConst && node.init !== null ? node.init : undefined);
+    targetScope.identifiers.set(localName, isConst ? init : undefined);
 
-    if (node.init?.type === 'TaggedTemplateExpression') {
-      addCssTagCandidate(node.init, localName);
+    if (init?.type === 'TaggedTemplateExpression') {
+      addCssTagCandidate(init, localName);
     }
   },
 
@@ -807,7 +814,7 @@ export function ecij(configuration?: Configuration | null): Plugin {
       } else if (statement.type === 'ExportDefaultDeclaration') {
         // Bind the exported value, unless it is a TypeScript interface, which has none
         if (statement.declaration.type !== 'TSInterfaceDeclaration') {
-          rootScope.identifiers.set(DEFAULT_EXPORT_LOCAL_NAME, statement.declaration);
+          rootScope.identifiers.set(DEFAULT_EXPORT_LOCAL_NAME, unwrap(statement.declaration));
           exportedLocalNames.set('default', DEFAULT_EXPORT_LOCAL_NAME);
         }
       } else if (statement.type === 'ExportAllDeclaration') {

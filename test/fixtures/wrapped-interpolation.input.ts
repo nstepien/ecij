@@ -1,6 +1,7 @@
 import { css } from 'ecij';
 
 import * as literals from './imported-literals';
+import labelClass, { iconClass } from './wrapped-style';
 import { border, color, gap, width } from './wrapped-values';
 
 declare const unknownValue: string;
@@ -19,4 +20,15 @@ export const wrappedClass = css`
 // The warning names the wrapped reference → NOT extracted
 export const wrappedUnresolvedClass = css`
   color: ${(unknownValue as string)!};
+`;
+
+// Class names keep their type assertions
+export const assertedClass = (css`
+  color: red;
+` as string)!;
+
+export const assertedClassesClass = css`
+  &.${assertedClass} .${iconClass}, .${labelClass} {
+    color: blue;
+  }
 `;
