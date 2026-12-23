@@ -1455,11 +1455,23 @@ export function ecij(configuration?: Configuration | null): Plugin {
       }
     },
 
-    hotUpdate({ file, modules }) {
-      const dependents = dependentsPerFile.get(file);
+    hotUpdate({ type, file, modules }) {
+      const updatedFiles = [file];
+
+      // Vite also updates the modules whose imports did not resolve when a file is created, as it
+      // can be the one they import. Their exports can change with it, like those of `export *`.
+      if (type === 'create') {
+        updatedFiles.push(...modules.map((moduleNode) => moduleNode.file!));
+      }
+
+      const dependents: string[] = [];
+
+      for (const updatedFile of updatedFiles) {
+        dependents.push(...(dependentsPerFile.get(updatedFile) ?? []));
+      }
 
       // Leave the update to Vite when no CSS depends on the edited module
-      if (dependents === undefined) {
+      if (dependents.length === 0) {
         return;
       }
 

@@ -747,6 +747,25 @@ test.for(['button.ts', 'tokens.ts'])(
   },
 );
 
+test('update the modules that interpolate the values of a created file in the Vite dev server', async () => {
+  await using fixtures = await mkdtempDisposable('./test/fixtures/edits-');
+  await cp('./test/fixtures/edits', fixtures.path, { recursive: true });
+  // The import of button.ts resolves, but not its color
+  await writeFile(join(fixtures.path, 'tokens.ts'), "export * from './colors';\n");
+
+  await using server = await createDevServer(fixtures.path);
+  const { client } = server.environments;
+
+  await expect(getStylesheets(client, '/button.ts')).resolves.toStrictEqual([]);
+  await expect(client.transformRequest('/tokens.ts')).rejects.toThrow(
+    'Failed to resolve import "./colors"',
+  );
+
+  await writeFile(join(fixtures.path, 'colors.ts'), "export const color = 'blue';\n");
+
+  await expect.poll(() => getStylesheets(client, '/button.ts')).toHaveLength(1);
+});
+
 test('leave the values of npm packages unresolved in a Vite dev server without a cache', async () => {
   await using fixtures = await mkdtempDisposable('./test/fixtures/edits-');
   const packagePath = join(fixtures.path, 'node_modules/npm-tokens');
