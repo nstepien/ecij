@@ -705,6 +705,48 @@ test('ignore the values of an edited module whose previous code is still being t
   await expect(getCode(client, stylesheet!)).resolves.toContain('gap: 2px');
 });
 
+test.for(['button.ts', 'tokens.ts'])(
+  'ignore the stylesheet of a module that is still being transformed when %s is edited',
+  async (file) => {
+    await using fixtures = await mkdtempDisposable('./test/fixtures/edits-');
+    await cp('./test/fixtures/edits', fixtures.path, { recursive: true });
+    await writeFile(join(fixtures.path, 'sizes.ts'), 'export const size = 1;\n');
+    await writeFile(
+      join(fixtures.path, 'button.ts'),
+      "import { css } from 'ecij';\n\nimport { size } from './sizes';\nimport { color } from './tokens';\n\nexport const buttonClass = css`\n  color: ${color};\n  width: ${size}px;\n`;\n",
+    );
+
+    const paused = Promise.withResolvers<void>();
+    const edited = Promise.withResolvers<void>();
+    await using server = await createDevServer(fixtures.path, {
+      plugins: [
+        {
+          name: 'slow-resolution',
+          enforce: 'pre',
+          resolveId: {
+            filter: { id: /sizes$/ },
+            async handler() {
+              paused.resolve();
+              await edited.promise;
+            },
+          },
+          watchChange: () => edited.resolve(),
+        },
+      ],
+    });
+    const { client } = server.environments;
+
+    // Pause the transform of button.ts once it has resolved the color of tokens.ts
+    const previousStylesheets = getStylesheets(client, '/button.ts');
+    await paused.promise;
+    await appendFile(join(fixtures.path, file), '// Edited\n');
+    const [previousStylesheet] = await previousStylesheets;
+
+    // Interpolates a class name of button.ts
+    await expect(getStylesheets(client, '/card.ts')).resolves.not.toContain(previousStylesheet);
+  },
+);
+
 test('leave the values of npm packages unresolved in a Vite dev server without a cache', async () => {
   await using fixtures = await mkdtempDisposable('./test/fixtures/edits-');
   const packagePath = join(fixtures.path, 'node_modules/npm-tokens');
