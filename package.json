@@ -73,9 +73,6 @@
       "optional": true
     }
   },
-  "overrides": {
-    "typescript": "$typescript"
-  },
   "devEngines": {
     "packageManager": {
       "name": "npm",
