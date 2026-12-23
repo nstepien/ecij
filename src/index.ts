@@ -655,6 +655,13 @@ export function ecij(configuration?: Configuration | null): Plugin {
   const stylesheetImportPerFile = new Map<string, string>();
 
   /**
+   * IDs of the modules whose stylesheets changed with an edit in Vite's dev server. A transform that
+   * started before the edit can still be running, and finish last, so their stylesheets are no
+   * longer registered in `stylesheetImportPerFile`, which only orders the CSS.
+   */
+  const editedModules = new Set<string>();
+
+  /**
    * Extracted CSS content per source file.
    *
    * Key: virtual module ID, Value: CSS content
@@ -1426,6 +1433,7 @@ export function ecij(configuration?: Configuration | null): Plugin {
         parsedFileInfoCache.clear();
         modulesWithoutFile.clear();
         stylesheetImportPerFile.clear();
+        editedModules.clear();
         extractedCssPerFile.clear();
         dependentsPerFile.clear();
       },
@@ -1437,10 +1445,13 @@ export function ecij(configuration?: Configuration | null): Plugin {
       // interpolate its values. Keep their CSS, as cached transforms may still import it.
       parsedFileInfoCache.delete(id);
       modulesWithoutFile.delete(id);
-      stylesheetImportPerFile.delete(id);
 
-      for (const dependentId of dependentsPerFile.get(id) ?? []) {
-        stylesheetImportPerFile.delete(dependentId);
+      for (const editedId of [id, ...(dependentsPerFile.get(id) ?? [])]) {
+        stylesheetImportPerFile.delete(editedId);
+
+        if (isDevServer(this)) {
+          editedModules.add(editedId);
+        }
       }
     },
 
@@ -1529,7 +1540,10 @@ export function ecij(configuration?: Configuration | null): Plugin {
 
           // Store the CSS extractions for this file
           extractedCssPerFile.set(cssModuleId, cssContent);
-          stylesheetImportPerFile.set(id, cssModuleId);
+
+          if (!editedModules.has(cleanId)) {
+            stylesheetImportPerFile.set(id, cssModuleId);
+          }
 
           let importStatements = '';
 
