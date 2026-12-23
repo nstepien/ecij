@@ -766,6 +766,25 @@ test('update the modules that interpolate the values of a created file in the Vi
   await expect.poll(() => getStylesheets(client, '/button.ts')).toHaveLength(1);
 });
 
+test('serve the stylesheets of server-rendered pages in the Vite dev server', async () => {
+  await using server = await createDevServer('./test/fixtures/edits');
+  const { client, ssr } = server.environments;
+
+  const [stylesheet] = await getStylesheets(client, '/button.ts');
+
+  // Vite adds this query to the stylesheets that pages link to
+  await expect(getCode(client, `${stylesheet}?direct`)).resolves.toMatchInlineSnapshot(`
+    ".css-8c61deff {
+      color: red;
+    }"
+  `);
+  // SSR frameworks inline the CSS in pages, from the environment that renders them
+  await expect(getCode(ssr, `${stylesheet}?inline`)).resolves.toMatchInlineSnapshot(`
+    "__vite_ssr_exportName__("default", () => { try { return __vite_ssr_export_default__ } catch {} });
+    const __vite_ssr_export_default__ = ".css-8c61deff {\\n  color: red;\\n}""
+  `);
+});
+
 test('leave the values of npm packages unresolved in a Vite dev server without a cache', async () => {
   await using fixtures = await mkdtempDisposable('./test/fixtures/edits-');
   const packagePath = join(fixtures.path, 'node_modules/npm-tokens');
