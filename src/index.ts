@@ -965,7 +965,7 @@ export function ecij(configuration?: Configuration | null): Plugin {
     if (syntaxError !== undefined) {
       context.warn(
         {
-          pluginCode: 'SYNTAX_ERROR',
+          code: 'SYNTAX_ERROR',
           message: `skipped CSS extraction — could not parse the module: ${syntaxError.message}`,
         },
         syntaxError.position,
@@ -1318,7 +1318,7 @@ export function ecij(configuration?: Configuration | null): Plugin {
               // Cannot resolve — skip this entire css`` block
               context.warn(
                 {
-                  pluginCode: 'UNRESOLVED_INTERPOLATION',
+                  code: 'UNRESOLVED_INTERPOLATION',
                   message: `skipped CSS extraction — could not resolve "${name}" to a static string or number`,
                 },
                 expression.start,
@@ -1327,7 +1327,7 @@ export function ecij(configuration?: Configuration | null): Plugin {
               // Complex expression — skip this entire css`` block
               context.warn(
                 {
-                  pluginCode: 'COMPLEX_INTERPOLATION',
+                  code: 'COMPLEX_INTERPOLATION',
                   message:
                     'skipped CSS extraction — interpolation is not a static string, number, or identifier',
                 },

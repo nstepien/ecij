@@ -15,10 +15,12 @@ import {
 } from 'rolldown';
 import {
   build,
+  createLogger,
   createServer,
   normalizePath,
   type BuildEnvironmentOptions,
   type DevEnvironment,
+  type InlineConfig,
 } from 'vite';
 import { expect, test } from 'vitest';
 import { createVitest } from 'vitest/node';
@@ -153,14 +155,15 @@ function assignModuleType(order: 'pre' | 'post', moduleType: string): RolldownPl
 }
 
 // Helper to create a Vite dev server with the ecij plugin, which closes when disposed
-async function createDevServer(root: string) {
+async function createDevServer(root: string, config?: InlineConfig) {
   const server = await createServer({
     root,
     configFile: false,
     logLevel: 'silent',
-    plugins: [ecij()],
     server: { middlewareMode: true, ws: false },
     appType: 'custom',
+    ...config,
+    plugins: [config?.plugins, ecij()],
   });
 
   return Object.assign(server, { [Symbol.asyncDispose]: () => server.close() });
@@ -346,6 +349,34 @@ test('emit sourcemaps for transformed modules in the Vite dev server', async () 
       "name": null,
       "source": "comprehensive.input.ts",
     }
+  `);
+});
+
+test('show where the skipped templates are in the Vite dev server', async () => {
+  const warnings: string[] = [];
+  await using server = await createDevServer('./test/fixtures', {
+    customLogger: {
+      ...createLogger('silent'),
+      warn(message) {
+        warnings.push(stripVTControlCharacters(message).replaceAll(normalizePath(cwd()), '<root>'));
+      },
+    },
+  });
+
+  await server.environments.client.transformRequest('/wrapped-interpolation.input.ts');
+
+  expect(warnings).toMatchInlineSnapshot(`
+    [
+      "warning: skipped CSS extraction — could not resolve "unknownValue" to a static string or number
+      Plugin: ecij
+      File: <root>/test/fixtures/wrapped-interpolation.input.ts:22:12
+      15 |  // The warning names the wrapped reference → NOT extracted
+      16 |  export const wrappedUnresolvedClass = css\`
+      17 |    color: \${unknownValue};
+         |             ^
+      18 |  \`;
+      19 |  // Class names keep their type assertions",
+    ]
   `);
 });
 
