@@ -1,5 +1,5 @@
 import { appendFile, cp, mkdir, mkdtempDisposable, readFile, writeFile } from 'node:fs/promises';
-import { join, relative } from 'node:path';
+import { basename, join, relative, resolve } from 'node:path';
 import { cwd } from 'node:process';
 import { stripVTControlCharacters } from 'node:util';
 
@@ -593,6 +593,116 @@ test('skip interpolated imports that modules export to each other in the Vite de
 
   // Following the import of `loop` from a.ts to b.ts and back would never end
   await expect(getCode(client, '/style.ts')).resolves.toContain('color: ${loop};');
+});
+
+// Browsers would run a module again if its hot updates used another URL than its importers
+test('add a single module to the graph of the Vite dev server for each interpolated import', async () => {
+  await using server = await createDevServer('./test/fixtures/edits');
+  const { client } = server.environments;
+
+  await client.transformRequest('/card.ts');
+
+  const modules = client.moduleGraph.getModulesByFile(
+    normalizePath(resolve('./test/fixtures/edits/button.ts')),
+  );
+  expect([...modules!].map((moduleNode) => moduleNode.url)).toStrictEqual(['/button.ts']);
+});
+
+test('transform the modules that a plugin loads once in the Vite dev server', async () => {
+  const transformedModules: string[] = [];
+  await using server = await createDevServer('./test/fixtures/edits', {
+    plugins: [
+      {
+        name: 'load-modules',
+        load: {
+          filter: { id: /\.ts$/ },
+          handler: (id) => readFile(id, 'utf8'),
+        },
+        transform: {
+          filter: { id: /\.ts$/ },
+          handler(_code, id) {
+            transformedModules.push(basename(id));
+          },
+        },
+      },
+    ],
+  });
+  const { client } = server.environments;
+
+  await client.transformRequest('/card.ts');
+  await client.transformRequest('/button.ts');
+  await client.transformRequest('/tokens.ts');
+
+  expect(transformedModules.toSorted()).toStrictEqual(['button.ts', 'card.ts', 'tokens.ts']);
+});
+
+test('resolve the class names of modules without a file in the Vite dev server', async () => {
+  // Modules that interpolate each other's class names
+  const modules = new Map(
+    [
+      ['a', 'b'],
+      ['b', 'a'],
+    ].map(([name, otherName]) => [
+      `/memory/${name}.js`,
+      `import { css } from 'ecij';\nimport { ${otherName} } from '/memory/${otherName}.js';\nexport const ${name} = css\`.\${${otherName}} { color: red; }\`;\n`,
+    ]),
+  );
+  await using server = await createDevServer('./test/fixtures', {
+    plugins: [
+      {
+        name: 'memory',
+        resolveId: (id) => (modules.has(id) ? id : null),
+        load: (id) => modules.get(id),
+      },
+    ],
+  });
+  const { client } = server.environments;
+
+  const codes = await Promise.all([...modules.keys()].map((id) => getCode(client, id)));
+
+  // Their names depend on where the repository is, as the modules are outside of it
+  expect(codes).toStrictEqual([
+    expect.stringMatching(/const a = "css-[\da-f]{8}";/),
+    expect.stringMatching(/const b = "css-[\da-f]{8}";/),
+  ]);
+});
+
+test('ignore the values of an edited module whose previous code is still being transformed', async () => {
+  await using fixtures = await mkdtempDisposable('./test/fixtures/edits-');
+  const buttonPath = join(fixtures.path, 'button.ts');
+  const buttonCode = "import { css } from 'ecij';\n\nexport const gap = 1;\n";
+  await writeFile(buttonPath, buttonCode);
+  await writeFile(
+    join(fixtures.path, 'card.ts'),
+    "import { css } from 'ecij';\n\nimport { gap } from './button';\n\nexport const cardClass = css`\n  gap: ${gap}px;\n`;\n",
+  );
+
+  const paused = Promise.withResolvers<void>();
+  const edited = Promise.withResolvers<void>();
+  await using server = await createDevServer(fixtures.path, {
+    plugins: [
+      {
+        name: 'slow-transform',
+        transform: {
+          filter: { id: /button\.ts$/ },
+          async handler() {
+            paused.resolve();
+            await edited.promise;
+          },
+        },
+        watchChange: () => edited.resolve(),
+      },
+    ],
+  });
+  const { client } = server.environments;
+
+  const previousTransform = client.transformRequest('/button.ts');
+  await paused.promise;
+  await writeFile(buttonPath, buttonCode.replace('1', '2'));
+  await previousTransform;
+
+  const [stylesheet] = await getStylesheets(client, '/card.ts');
+  await expect(getCode(client, stylesheet!)).resolves.toContain('gap: 2px');
 });
 
 test('leave the values of npm packages unresolved in a Vite dev server without a cache', async () => {
