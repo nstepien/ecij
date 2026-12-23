@@ -318,6 +318,12 @@ function findBindingScope(name: string, scope: Scope): Scope | undefined {
   return;
 }
 
+// Whether a hook runs in Vite's dev server, which transforms the modules that are requested one by
+// one, unlike builds and the bundled mode of the dev server
+function isDevServer({ environment }: { environment?: Vite.Environment }): boolean {
+  return environment?.mode === 'dev' && !environment.config.isBundled;
+}
+
 // Whether `name` is bound to ecij's `css` in `scope`, which a local binding of the same name shadows
 function isCssTag(name: string, scope: Scope): boolean {
   const binding = findBindingScope(name, scope)?.identifiers.get(name);
@@ -637,6 +643,9 @@ export function ecij(configuration?: Configuration | null): Plugin {
    */
   const parsedFileInfoCache = new Map<string, MaybePromise<ParsedFileInfo | undefined>>();
 
+  /** IDs of the imported modules that have no file to read their values from in Vite's dev server. */
+  const modulesWithoutFile = new Set<string>();
+
   /**
    * Generated CSS module IDs for each source file, imported ahead of the stylesheet of any
    * module that interpolates its class names, to preserve the cascade order.
@@ -919,9 +928,9 @@ export function ecij(configuration?: Configuration | null): Plugin {
     try {
       code = await context.fs.readFile(filePath, { encoding: 'utf8' });
     } catch {
-      // The values of modules without a file, like virtual modules, are unknown. Their code is not
-      // parsed instead, as Vite's dev server does not provide it, and they would only resolve in
-      // builds.
+      // The values of modules without a file, like virtual modules, are unknown, unless their
+      // transform cached their parse, as they import from ecij. Their code is not parsed instead,
+      // as Vite's dev server does not provide it, and they would only resolve in builds.
       return;
     }
 
@@ -955,7 +964,9 @@ export function ecij(configuration?: Configuration | null): Plugin {
     // when a plugin loads it, and its own values are unknown.
     const parsedInfo = parseFile(filePath, code, meta.moduleType);
 
-    if (moduleId === filePath) {
+    // Vite's dev server can still be transforming the previous code of an edited file, so there the
+    // values of a file are only read from disk
+    if (moduleId === filePath && (!isDevServer(context) || modulesWithoutFile.has(filePath))) {
       parsedFileInfoCache.set(filePath, parsedInfo);
     }
     const { declarations, importInsertionPosition, syntaxError } = parsedInfo;
@@ -1026,12 +1037,24 @@ export function ecij(configuration?: Configuration | null): Plugin {
 
       dependents.add(filePath);
 
+      // Vite's dev server does not transform a module loaded with `this.load()`, unless a plugin
+      // loads its code, and then it does so every time. It also adds the module to its graph under
+      // a URL that browsers do not request. So only the modules without a file are loaded there,
+      // for their transform to cache their parse. It does so before it waits for other modules, so
+      // modules that interpolate each other's class names do not wait for each other.
+      if (isDevServer(context)) {
+        const parsedInfo = await loadParsedFile(context, id);
+        if (parsedInfo !== undefined) return parsedInfo;
+
+        modulesWithoutFile.add(id);
+        await context.load(resolvedId);
+        return loadParsedFile(context, id);
+      }
+
       // Wait for the imported module's transform, which registers the stylesheet that
-      // `resolveMember` imports. Vite's dev server does not transform modules loaded this way,
-      // so there the stylesheet is only imported once that module has been transformed.
-      // Loading a module whose transform waits for this one would never finish, which
-      // happens when modules interpolate each other's class names. Its stylesheet is then
-      // not registered yet, but values come from the module's parse either way.
+      // `resolveMember` imports. Loading a module whose transform waits for this one would never
+      // finish, which happens when modules interpolate each other's class names. Its stylesheet is
+      // then not registered yet, but values come from the module's parse either way.
       if (!isWaitingFor(id, moduleId)) {
         let awaitedIds = pendingLoads.get(moduleId);
 
@@ -1401,6 +1424,7 @@ export function ecij(configuration?: Configuration | null): Plugin {
 
         // Clear caches between builds (`pendingLoads` empties itself as each load settles)
         parsedFileInfoCache.clear();
+        modulesWithoutFile.clear();
         stylesheetImportPerFile.clear();
         extractedCssPerFile.clear();
         dependentsPerFile.clear();
@@ -1412,6 +1436,7 @@ export function ecij(configuration?: Configuration | null): Plugin {
       // and the stylesheets that change with it: its own, and those of the modules that
       // interpolate its values. Keep their CSS, as cached transforms may still import it.
       parsedFileInfoCache.delete(id);
+      modulesWithoutFile.delete(id);
       stylesheetImportPerFile.delete(id);
 
       for (const dependentId of dependentsPerFile.get(id) ?? []) {
