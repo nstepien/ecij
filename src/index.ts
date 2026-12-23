@@ -655,8 +655,7 @@ export function ecij(configuration?: Configuration | null): Plugin {
   /**
    * The modules whose CSS interpolates values exported by each module.
    *
-   * Key: module ID, query included, Value: IDs of the modules interpolating its values, without
-   * their queries
+   * Key: module ID, Value: IDs of the modules interpolating its values, without their queries
    */
   const dependentsPerFile = new Map<string, Set<string>>();
 
@@ -1012,6 +1011,11 @@ export function ecij(configuration?: Configuration | null): Plugin {
 
       const { id } = resolvedId;
 
+      // The code of a module whose ID has a query can differ from that of its file, so its values
+      // are unknown. Waiting for it could also never finish: Vite's dev server gives queries to the
+      // npm packages it pre-bundles, and only loads them once all the transforms are done.
+      if (id.includes('?')) return;
+
       // Record the dependency so that editing the imported module updates the transformed one
       let dependents = dependentsPerFile.get(id);
 
@@ -1027,10 +1031,7 @@ export function ecij(configuration?: Configuration | null): Plugin {
       // so there the stylesheet is only imported once that module has been transformed.
       // Loading a module whose transform waits for this one would never finish, which
       // happens when modules interpolate each other's class names. Its stylesheet is then
-      // not registered yet, but values come from the module's parse either way. Transforms are
-      // identified by their module IDs, queries included, like the modules they load, so that a
-      // cycle through a module whose ID has a query is recognized too, like a transform that loads
-      // itself through the `export *` of a module that re-exports it.
+      // not registered yet, but values come from the module's parse either way.
       if (!isWaitingFor(id, moduleId)) {
         let awaitedIds = pendingLoads.get(moduleId);
 

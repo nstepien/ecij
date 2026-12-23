@@ -1,4 +1,4 @@
-import { appendFile, cp, mkdtempDisposable, readFile, writeFile } from 'node:fs/promises';
+import { appendFile, cp, mkdir, mkdtempDisposable, readFile, writeFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { cwd } from 'node:process';
 import { stripVTControlCharacters } from 'node:util';
@@ -593,6 +593,29 @@ test('skip interpolated imports that modules export to each other in the Vite de
 
   // Following the import of `loop` from a.ts to b.ts and back would never end
   await expect(getCode(client, '/style.ts')).resolves.toContain('color: ${loop};');
+});
+
+test('leave the values of npm packages unresolved in a Vite dev server without a cache', async () => {
+  await using fixtures = await mkdtempDisposable('./test/fixtures/edits-');
+  const packagePath = join(fixtures.path, 'node_modules/npm-tokens');
+  await mkdir(packagePath, { recursive: true });
+  await writeFile(
+    join(packagePath, 'package.json'),
+    '{ "name": "npm-tokens", "type": "module", "exports": "./index.js" }\n',
+  );
+  await writeFile(join(packagePath, 'index.js'), 'export const spacing = 8;\n');
+  await writeFile(
+    join(fixtures.path, 'style.js'),
+    "import { css } from 'ecij';\nimport { spacing } from 'npm-tokens';\n\nexport const spacedClass = css`\n  padding: ${spacing}px;\n`;\n",
+  );
+
+  await using server = await createDevServer(fixtures.path, { cacheDir: '.vite' });
+
+  // Vite only loads the packages it pre-bundles once every requested module is transformed, so
+  // waiting for one of them in a transform would never finish
+  await expect(getCode(server.environments.client, '/style.js')).resolves.toContain(
+    'padding: ${spacing}px;',
+  );
 });
 
 test("rerun tests with Vitest's file system module cache", async () => {
@@ -3697,8 +3720,8 @@ test.for([/cycle-b\.ts$/, /\.css$/])(
   },
 );
 
-// A transform recognizes the modules whose transforms wait for it, itself included, by their module
-// IDs, queries included, so it does not wait for them in turn
+// A transform does not wait for the modules whose IDs have queries, as their values are unknown, so
+// it cannot wait for itself or for a module that waits for it through one of them
 test('build modules whose IDs have queries and that wait for each other', async () => {
   // Load the modules whose IDs have a `?variant` query from their files
   const options: InputOptions = {
@@ -3751,7 +3774,7 @@ test('build modules whose IDs have queries and that wait for each other', async 
         "message": "skipped CSS extraction — could not resolve "barrel.color" to a static string or number",
         "plugin": "ecij",
         "pluginCode": "UNRESOLVED_INTERPOLATION",
-        "pos": 420,
+        "pos": 423,
       },
     ]
   `);
@@ -3777,7 +3800,7 @@ test('build modules whose IDs have queries and that wait for each other', async 
     [
       {
         "code": "PLUGIN_WARNING",
-        "frame": " 9: // modules whose IDs have queries are unknown → NOT extracted
+        "frame": " 9: // queries are unknown, so they are not loaded → NOT extracted
     10: export const bClass = css\`
     11:   color: \${aValue};
                    ^
@@ -3792,7 +3815,7 @@ test('build modules whose IDs have queries and that wait for each other', async 
         "message": "skipped CSS extraction — could not resolve "aValue" to a static string or number",
         "plugin": "ecij",
         "pluginCode": "UNRESOLVED_INTERPOLATION",
-        "pos": 381,
+        "pos": 384,
       },
     ]
   `);

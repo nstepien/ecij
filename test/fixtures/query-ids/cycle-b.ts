@@ -5,8 +5,8 @@ import { aValue } from './cycle-a.ts?variant';
 
 export const bValue = 'green';
 
-// The transform of cycle-a.ts?variant waits for this module, so it is not loaded. The values of
-// modules whose IDs have queries are unknown → NOT extracted
+// The transform of cycle-a.ts?variant waits for this module. The values of modules whose IDs have
+// queries are unknown, so they are not loaded → NOT extracted
 export const bClass = css`
   color: ${aValue};
 `;
