@@ -657,19 +657,15 @@ export function ecij(configuration?: Configuration | null): Plugin {
    * transforms it is waiting for.
    */
   function isWaitingFor(moduleId: string, targetId: string): boolean {
-    // The set also visits the IDs added to it on the way, each of them once, as the transforms of
-    // concurrent builds can wait for each other's modules in a cycle that no build has by itself
-    const awaitedIds = new Set([moduleId]);
-
-    for (const awaitedId of awaitedIds) {
-      if (awaitedId === targetId) return true;
-
-      for (const id of pendingLoads.get(awaitedId) ?? []) {
-        awaitedIds.add(id);
-      }
+    if (moduleId === targetId) {
+      return true;
     }
 
-    return false;
+    // Follow each module once, as concurrent builds can wait for the same ones. The waits never
+    // form a cycle, as the ones that would close it are not added.
+    return new Set(pendingLoads.get(moduleId))
+      .values()
+      .some((awaitedId) => isWaitingFor(awaitedId, targetId));
   }
 
   /**
