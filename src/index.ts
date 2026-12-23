@@ -638,12 +638,19 @@ export function ecij(configuration?: Configuration | null): Plugin {
   const dependentsPerFile = new Map<string, Set<string>>();
 
   /**
-   * The module that each running transform is waiting for through `this.load()`. A transform
-   * resolves one value at a time, so it waits for one module at most.
+   * The modules that the running transforms of each module are waiting for through `this.load()`.
+   * A transform resolves one value at a time, so it waits for one module at most, but concurrent
+   * builds can each transform the module.
    *
-   * Key: module ID, Value: module ID
+   * Key: module ID, Value: IDs of the awaited modules, one per waiting transform
    */
-  const pendingLoads = new Map<string, string>();
+  const pendingLoads = new Map<string, string[]>();
+
+  /**
+   * Number of running builds. Concurrent builds can share the plugin, like those of the formats of
+   * a tsdown config.
+   */
+  let runningBuilds = 0;
 
   /**
    * Whether the transform of `moduleId` is waiting for `targetId`, directly or through the
@@ -654,9 +661,11 @@ export function ecij(configuration?: Configuration | null): Plugin {
       return true;
     }
 
-    const awaitedId = pendingLoads.get(moduleId);
-
-    return awaitedId !== undefined && isWaitingFor(awaitedId, targetId);
+    // Follow each module once, as concurrent builds can wait for the same ones. The waits never
+    // form a cycle, as the ones that would close it are not added.
+    return new Set(pendingLoads.get(moduleId))
+      .values()
+      .some((awaitedId) => isWaitingFor(awaitedId, targetId));
   }
 
   /**
@@ -985,12 +994,24 @@ export function ecij(configuration?: Configuration | null): Plugin {
       // cycle through a module whose ID has a query is recognized too, like a transform that loads
       // itself through the `export *` of a module that re-exports it.
       if (!isWaitingFor(id, moduleId)) {
-        pendingLoads.set(moduleId, id);
+        let awaitedIds = pendingLoads.get(moduleId);
+
+        if (awaitedIds === undefined) {
+          awaitedIds = [];
+          pendingLoads.set(moduleId, awaitedIds);
+        }
+
+        awaitedIds.push(id);
 
         try {
           await context.load(resolvedId);
         } finally {
-          pendingLoads.delete(moduleId);
+          // Keep what the module's transforms in concurrent builds are waiting for
+          awaitedIds.splice(awaitedIds.indexOf(id), 1);
+
+          if (awaitedIds.length === 0) {
+            pendingLoads.delete(moduleId);
+          }
         }
       }
 
@@ -1321,12 +1342,30 @@ export function ecij(configuration?: Configuration | null): Plugin {
   const plugin: Plugin & Pick<Vite.Plugin, 'hotUpdate' | 'configureVitest'> = {
     name: 'ecij',
 
-    buildEnd() {
-      // Clear caches between builds (`pendingLoads` empties itself as each load settles)
-      parsedFileInfoCache.clear();
-      stylesheetImportPerFile.clear();
-      extractedCssPerFile.clear();
-      dependentsPerFile.clear();
+    // Both hooks run before those of the other plugins, as one that throws keeps the following ones
+    // from running, which would leave the count off
+    buildStart: {
+      order: 'pre',
+      handler() {
+        runningBuilds++;
+      },
+    },
+
+    buildEnd: {
+      order: 'pre',
+      handler() {
+        // A Vite dev server that closes before it listens only calls `buildEnd`
+        runningBuilds = Math.max(0, runningBuilds - 1);
+
+        // Concurrent builds still need the stylesheets they have not loaded yet
+        if (runningBuilds > 0) return;
+
+        // Clear caches between builds (`pendingLoads` empties itself as each load settles)
+        parsedFileInfoCache.clear();
+        stylesheetImportPerFile.clear();
+        extractedCssPerFile.clear();
+        dependentsPerFile.clear();
+      },
     },
 
     watchChange(id) {
