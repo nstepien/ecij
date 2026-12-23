@@ -103,6 +103,7 @@ async function bundleWithRolldown(
   input: string,
   options?: InputOptions,
   outputOptions?: OutputOptions,
+  plugin = ecij(),
 ) {
   const logs: RolldownLog[] = [];
   // Modules are transformed concurrently, so key the stylesheets by module ID to put them in order
@@ -113,7 +114,7 @@ async function bundleWithRolldown(
     input,
     plugins: [
       options?.plugins,
-      ecij(),
+      plugin,
       {
         name: 'stylesheets-as-side-effects',
         transform: {
@@ -3530,6 +3531,47 @@ test("build modules that interpolate each other's class names", async () => {
   `);
   expect(result.logs).toMatchInlineSnapshot(`[]`);
 });
+
+// tsdown builds its formats concurrently with the same plugin, so a build must neither clear the
+// stylesheets of another one nor forget which modules the transforms of another one wait for
+test.for([/cycle-b\.ts$/, /\.css$/])(
+  'share the plugin with a build that finishes while another one loads %s',
+  async (pausedId) => {
+    const plugin = ecij();
+    const paused = Promise.withResolvers<void>();
+    const resumed = Promise.withResolvers<void>();
+
+    const pausedBuild = bundleWithRolldown(
+      './test/fixtures/cycle-a.ts',
+      {
+        plugins: {
+          name: 'pause',
+          load: {
+            filter: { id: pausedId },
+            async handler() {
+              paused.resolve();
+              await resumed.promise;
+              return null;
+            },
+          },
+        },
+      },
+      undefined,
+      plugin,
+    );
+
+    await paused.promise;
+    const { chunk, stylesheets } = await bundleWithRolldown(
+      './test/fixtures/cycle-a.ts',
+      undefined,
+      undefined,
+      plugin,
+    );
+    resumed.resolve();
+
+    await expect(pausedBuild).resolves.toMatchObject({ chunk: { code: chunk.code }, stylesheets });
+  },
+);
 
 // A transform recognizes the modules whose transforms wait for it, itself included, by their module
 // IDs, queries included, so it does not wait for them in turn
