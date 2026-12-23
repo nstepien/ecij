@@ -171,8 +171,9 @@ const D_TS_FILE_REGEX = /\.d\.ts$/;
 // `import { css } from 'ecij'`, with or without spaces, as minified code has none
 const ECIJ_IMPORT_REGEX = /\}\s*from\s*["']ecij["']/;
 
-// Match the generated stylesheet IDs, like /src/Button.tsx.1a2b3c4d.css
-const STYLESHEET_ID_REGEX = /\.[0-9a-f]{8}\.css$/;
+// Match the generated stylesheet IDs, like /src/Button.tsx.1a2b3c4d.css, with or without a query,
+// like the `?direct` that Vite's dev server adds to the stylesheets that pages link to
+const STYLESHEET_ID_REGEX = /\.[0-9a-f]{8}\.css(?:\?|$)/;
 
 // The local name of the value of `export default`, as the spec names it, which no identifier can be
 const DEFAULT_EXPORT_LOCAL_NAME = '*default*';
@@ -316,6 +317,12 @@ function findBindingScope(name: string, scope: Scope): Scope | undefined {
     if (current.identifiers.has(name)) return current;
   }
   return;
+}
+
+// Removes the query of a module ID, like the `?inline` of /src/Button.tsx?inline
+function removeQuery(id: string): string {
+  const queryIndex = id.indexOf('?');
+  return queryIndex === -1 ? id : id.slice(0, queryIndex);
 }
 
 // Whether a hook runs in Vite's dev server, which transforms the modules that are requested one by
@@ -1507,7 +1514,13 @@ export function ecij(configuration?: Configuration | null): Plugin {
       handler(id) {
         // Claim the generated stylesheet IDs. They look like file paths but do not exist on
         // disk, so without this they would fail to resolve before `load` ever sees them.
-        return extractedCssPerFile.has(id) ? id : null;
+        if (extractedCssPerFile.has(removeQuery(id))) return id;
+
+        // Vite's dev server also requests them by URL, relative to its root, like those that
+        // server-rendered pages link to. Keep the query, as it decides how Vite serves the CSS.
+        const { environment }: { environment?: Vite.Environment } = this;
+        const rootId = `${environment?.config.root}${id}`;
+        return extractedCssPerFile.has(removeQuery(rootId)) ? rootId : null;
       },
     },
 
@@ -1515,7 +1528,7 @@ export function ecij(configuration?: Configuration | null): Plugin {
       filter: { id: STYLESHEET_ID_REGEX },
       handler(id) {
         // Return the CSS content for extracted CSS modules
-        return extractedCssPerFile.get(id) ?? null;
+        return extractedCssPerFile.get(removeQuery(id)) ?? null;
       },
     },
 
@@ -1529,9 +1542,7 @@ export function ecij(configuration?: Configuration | null): Plugin {
         code: ECIJ_IMPORT_REGEX,
       },
       async handler(code, id, meta) {
-        // Remove query parameters from the ID
-        const queryIndex = id.indexOf('?');
-        const cleanId = queryIndex === -1 ? id : id.slice(0, queryIndex);
+        const cleanId = removeQuery(id);
 
         // Extract CSS from the code
         const { magicString, importInsertionPosition, cssContent, stylesheetDependencies } =
